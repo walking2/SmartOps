@@ -4,21 +4,26 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.smartops.agent.agent.AgentToolRegistry;
 import com.smartops.agent.agent.client.LlmClient;
 import com.smartops.agent.common.BusinessException;
+import com.smartops.agent.common.ErrorCode;
 import com.smartops.agent.context.PendingToolCallContext;
 import com.smartops.agent.domain.AgentChatStep;
 import com.smartops.agent.dto.AgentChatRequest;
+import com.smartops.agent.dto.AgentToolExecuteResult;
 import com.smartops.agent.dto.ConversationMessage;
 import com.smartops.agent.dto.LlmChatResponse;
+import com.smartops.agent.dto.LlmToolCall;
 import com.smartops.agent.mapper.AgentChatStepMapper;
 import com.smartops.agent.security.CurrentUserService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mockito;
 import org.springframework.core.task.AsyncTaskExecutor;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
@@ -29,6 +34,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -47,6 +53,8 @@ class AgentChatStreamServiceTest {
     private final AgentConversationService agentConversationService = mock(AgentConversationService.class);
     private final CurrentUserService currentUserService = mock(CurrentUserService.class);
     private final AgentChatStepMapper stepMapper = mock(AgentChatStepMapper.class);
+    private final AgentChatRunService runService = mock(AgentChatRunService.class);
+    private final AgentToolLogService agentToolLogService = mock(AgentToolLogService.class);
 
     private AgentChatStreamService streamService;
     // 用 spy 包裹真实注册器，既保留 emitter 挂接/广播的真实行为，又能按需桩化取消标记
@@ -65,7 +73,9 @@ class AgentChatStreamServiceTest {
                 agentConversationService,
                 currentUserService,
                 registry,
-                stepService
+                stepService,
+                runService,
+                agentToolLogService
         );
 
         AtomicLong idGenerator = new AtomicLong(1);
@@ -100,6 +110,73 @@ class AgentChatStreamServiceTest {
         verify(stepMapper, atLeastOnce()).insert(captor.capture());
         List<String> eventTypes = captor.getAllValues().stream().map(AgentChatStep::getEventType).toList();
         assertThat(eventTypes).contains("run_started", "step", "answer_delta", "answer_completed", "run_completed");
+    }
+
+    /** 给定工具路径正常执行，当发起流式对话时，应按 create→tool→summary→answer→completed 顺序写阶段检查点。 */
+    @Test
+    void toolPathShouldWritePhaseCheckpointsInOrder() {
+        when(currentUserService.getUserId()).thenReturn(100L);
+        when(agentConversationService.beginTurn(eq(100L), anyString(), eq("查一下库存")))
+                .thenReturn(List.<ConversationMessage>of());
+        when(agentClarificationService.getPendingContext(anyString())).thenReturn((PendingToolCallContext) null);
+        when(agentToolRegistry.getAvailableTools()).thenReturn(List.of());
+        LlmToolCall toolCall = new LlmToolCall("call-1", "query_current_stock", Map.of());
+        when(llmClient.chatWithTools(eq("查一下库存"), any(), any()))
+                .thenReturn(new LlmChatResponse(true, List.of(toolCall), null));
+        AgentToolExecuteResult execResult = new AgentToolExecuteResult();
+        execResult.setSuccess(true);
+        execResult.setNeedClarification(false);
+        execResult.setMessage("工具执行成功");
+        when(agentToolExecuteService.execute(any())).thenReturn(execResult);
+        when(llmClient.summarizeToolResult(eq("查一下库存"), any(), any(), any())).thenReturn("库存综合情况良好。");
+
+        AgentChatRequest request = new AgentChatRequest();
+        request.setMessage("查一下库存");
+        streamService.startStream(request);
+
+        // 阶段检查点顺序：先建 run，再依次推进 TOOL→SUMMARY→ANSWER，最后标记完成
+        InOrder order = inOrder(runService);
+        order.verify(runService).safeCreate(anyString(), anyString(), eq(100L), eq("查一下库存"));
+        order.verify(runService).safeAdvanceToTool(anyString(), eq(List.of(toolCall)));
+        order.verify(runService).safeAdvancePhase(anyString(), eq(RunPhase.SUMMARY));
+        order.verify(runService).safeAdvanceToAnswer(anyString(), eq("库存综合情况良好。"));
+        order.verify(runService).safeMarkCompleted(anyString());
+    }
+
+    /** 给定总结阶段抛可重试异常，当流式执行失败时，应标记 FAILED 并在 error 事件带 resumable=true。 */
+    @Test
+    void summaryFailureShouldMarkFailedResumable() {
+        when(currentUserService.getUserId()).thenReturn(100L);
+        when(agentConversationService.beginTurn(eq(100L), anyString(), eq("查一下库存")))
+                .thenReturn(List.<ConversationMessage>of());
+        when(agentClarificationService.getPendingContext(anyString())).thenReturn((PendingToolCallContext) null);
+        when(agentToolRegistry.getAvailableTools()).thenReturn(List.of());
+        LlmToolCall toolCall = new LlmToolCall("call-1", "query_current_stock", Map.of());
+        when(llmClient.chatWithTools(eq("查一下库存"), any(), any()))
+                .thenReturn(new LlmChatResponse(true, List.of(toolCall), null));
+        AgentToolExecuteResult execResult = new AgentToolExecuteResult();
+        execResult.setSuccess(true);
+        execResult.setNeedClarification(false);
+        when(agentToolExecuteService.execute(any())).thenReturn(execResult);
+        // 总结阶段抛可重试的大模型调用异常
+        when(llmClient.summarizeToolResult(anyString(), any(), any(), any()))
+                .thenThrow(new BusinessException(ErrorCode.LLM_CALL_FAILED, "大模型超时"));
+        when(runService.currentPhaseOrDefault(anyString())).thenReturn(RunPhase.SUMMARY);
+        when(runService.safeMarkFailed(anyString(), any(), eq(ErrorCode.LLM_CALL_FAILED), anyString()))
+                .thenReturn(true);
+
+        AgentChatRequest request = new AgentChatRequest();
+        request.setMessage("查一下库存");
+        streamService.startStream(request);
+
+        verify(runService).safeMarkFailed(anyString(), any(), eq(ErrorCode.LLM_CALL_FAILED), anyString());
+        ArgumentCaptor<AgentChatStep> captor = ArgumentCaptor.forClass(AgentChatStep.class);
+        verify(stepMapper, atLeastOnce()).insert(captor.capture());
+        // 找到 error 事件，其 payload 应携带 resumable=true 供前端展示“继续”按钮
+        AgentChatStep errorStep = captor.getAllValues().stream()
+                .filter(step -> "error".equals(step.getEventType()))
+                .findFirst().orElseThrow();
+        assertThat(errorStep.getPayloadJson()).contains("resumable").contains("true");
     }
 
     /** 给定运行前即已请求取消，当发起流式对话时，应发出 CANCELLED 收尾事件且不触发 LLM 路由。 */

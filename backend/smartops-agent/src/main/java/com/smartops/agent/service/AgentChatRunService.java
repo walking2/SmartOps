@@ -166,6 +166,23 @@ public class AgentChatRunService {
     }
 
     /**
+     * 读取 run 当前阶段，供失败标记判定 resumable 使用（只读、容错）。
+     *
+     * @return run 当前 phase；记录缺失/存储异常/枚举非法时降级为 ROUTING
+     */
+    public RunPhase currentPhaseOrDefault(String runId) {
+        try {
+            AgentChatRun run = runMapper.selectByRunId(runId);
+            if (run != null && run.getPhase() != null) {
+                return RunPhase.valueOf(run.getPhase());
+            }
+        } catch (Exception exception) {
+            log.warn("读取 run 阶段失败，按 ROUTING 处理。runId={}", runId, exception);
+        }
+        return RunPhase.ROUTING;
+    }
+
+    /**
      * 解析工具调用计划 JSON。
      *
      * @return 解析出的工具调用列表；为空或解析失败返回 null（触发续跑回退 ROUTING）

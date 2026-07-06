@@ -82,6 +82,10 @@ public class AgentChatStreamService {
     private final AgentChatStreamRegistry streamRegistry;
     /** 步骤事件服务：事件落库、分配 eventId 并推送给已挂接的 emitter。 */
     private final AgentChatStepService stepService;
+    /** run 状态机服务：阶段检查点、失败/终态标记、续跑抢占。 */
+    private final AgentChatRunService runService;
+    /** 工具日志服务：续跑时按 run 捞取已成功的工具结果复用。 */
+    private final AgentToolLogService agentToolLogService;
 
     /**
      * 开启一次流式对话（SSE 入口）。
@@ -103,6 +107,8 @@ public class AgentChatStreamService {
         Long userId = currentUserService.getUserId();
         String runId = UUID.randomUUID().toString();
 
+        // 先落 run 记录（失败仅告警，不影响实时流式），保证 run 行先于任何事件存在
+        runService.safeCreate(runId, conversationId, userId, userMessage);
         // 注意：userId 必须在请求线程中先取好，异步线程里没有登录上下文
         return streamRegistry.createRun(runId, conversationId, userId,
                 () -> processRun(runId, conversationId, userId, userMessage));
@@ -180,11 +186,12 @@ public class AgentChatStreamService {
     }
 
     /**
-     * 流式 run 的主编排逻辑（在注册器的异步线程中执行）。
+     * 流式 run 的主编排逻辑（首跑，在注册器的异步线程中执行）。
      *
      * 阶段顺序：run_started → 加载历史 →（澄清恢复分支）→ 意图识别
      * → 工具执行 →（澄清等待分支）→ 结果总结 → 答案分片输出 → run_completed。
-     * 每个阶段前后通过 publish 推送事件，阶段之间穿插取消检查点。
+     * 意图识别/工具/总结/答案四阶段拆入 {@link #runPhases}，阶段边界写 run 状态检查点，
+     * 事件序列与拆分前保持一致；检查点均走 {@code safe*} 降级，不影响实时流式。
      */
     private void processRun(String runId, String conversationId, Long userId, String userMessage) {
         // 生命周期事件：run 开始
@@ -199,76 +206,185 @@ public class AgentChatStreamService {
             // 本条消息不走意图识别，直接尝试恢复挂起的工具调用
             PendingToolCallContext pending = agentClarificationService.getPendingContext(conversationId);
             if (pending != null) {
+                // 挂起上下文会被消费、无法重放，标记为不可续跑分支
+                runService.safeAdvancePhase(runId, RunPhase.CLARIFY_RESUME);
                 AgentChatResponse response = resumePendingCall(
                         runId, conversationId, userId, userMessage, history, pending);
                 finishRun(runId, conversationId, userId, response);
                 return;
             }
 
-            // Measure routing latency separately from tools and summary.
-            // 意图识别阶段：单独计时，便于前端区分路由、工具、总结各自的耗时
-            List<AgentToolDefinition> tools = agentToolRegistry.getAvailableTools();
-            long llmRoutingStartedAt = System.nanoTime();
-            publish(stepEvent(runId, conversationId, "llm-routing", "llm", "意图识别", "RUNNING",
-                    "正在判断是否需要调用工具", null), userId);
-            LlmChatResponse llmResponse = llmClient.chatWithTools(userMessage, history, tools);
-            publish(stepEvent(runId, conversationId, "llm-routing", "llm", "意图识别", "SUCCESS",
-                    Boolean.TRUE.equals(llmResponse.getNeedToolCall()) ? "已规划工具调用" : "无需工具调用",
-                    null, elapsedMillis(llmRoutingStartedAt)), userId);
-
-            // 无需工具：大模型直接给出答案，跳过工具执行与总结阶段
-            if (Boolean.FALSE.equals(llmResponse.getNeedToolCall())) {
-                finishRun(runId, conversationId, userId,
-                        response(llmResponse.getAnswer(), conversationId, false, List.of(), List.of()));
-                return;
-            }
-
-            List<LlmToolCall> toolCalls = llmResponse.getToolCall();
-            if (toolCalls == null || toolCalls.isEmpty()) {
-                throw new BusinessException(ErrorCode.LLM_CALL_FAILED, "大模型未返回有效的工具调用信息");
-            }
-
-            // 工具执行阶段：逐个执行大模型规划的工具调用
-            List<LlmToolResult> toolResults = executeToolCalls(
-                    runId, conversationId, userId, toolCalls, userMessage);
-            checkCancelled(runId, conversationId, userId);
-
-            // 澄清等待分支：工具要求用户从候选项中确认时，
-            // 推送 WAITING_USER 事件并提前结束本轮，等下一条消息恢复
-            AgentChatResponse clarification = findClarification(toolResults, conversationId);
-            if (clarification != null) {
-                publish(stepEvent(runId, conversationId, "clarification", "clarification", "等待用户确认",
-                        "WAITING_USER", clarification.getAnswer(), Map.of(
-                                "conversationId", clarification.getConversationId(),
-                                "candidates", clarification.getCandidates(),
-                                "needClarification", true)), userId);
-                finishRun(runId, conversationId, userId, clarification);
-                return;
-            }
-
-            // Measure final answer synthesis separately.
-            // 总结阶段：把工具结果交回大模型生成最终自然语言回答，单独计时
-            long llmSummaryStartedAt = System.nanoTime();
-            publish(stepEvent(runId, conversationId, "llm-summary", "llm", "总结结果", "RUNNING",
-                    "正在生成最终回答", null), userId);
-            String finalAnswer = llmClient.summarizeToolResult(
-                    userMessage, history, toolCalls, toolResults);
-            publish(stepEvent(runId, conversationId, "llm-summary", "llm", "总结结果", "SUCCESS",
-                    "最终回答已生成", null, elapsedMillis(llmSummaryStartedAt)), userId);
-
-            finishRun(runId, conversationId, userId, response(
-                    finalAnswer, conversationId, false, List.of(), extractKnowledgeSources(toolResults)));
+            // 首跑从 ROUTING 阶段进入统一驱动
+            RunContext ctx = newContext(runId, conversationId, userId, userMessage, history);
+            runPhases(ctx, RunPhase.ROUTING);
         } catch (RunCancelledException exception) {
             // 取消信号：专用异常类型，按正常结束（CANCELLED）收尾，不算错误
+            runService.safeMarkCancelled(runId);
             publish(runEvent(runId, conversationId, "run_completed", "本轮已取消", "CANCELLED"), userId);
         } catch (BusinessException exception) {
-            publish(errorEvent(runId, conversationId, exception.getErrorCode().name(), exception.getMessage()), userId);
+            failRun(runId, conversationId, userId, exception.getErrorCode(), exception.getMessage());
         } catch (Exception exception) {
             // 兜底异常：只对外暴露通用错误文案，详细堆栈记录到日志
             log.error("流式对话处理失败，runId={}", runId, exception);
-            publish(errorEvent(runId, conversationId, ErrorCode.INTERNAL_ERROR.name(),
-                    ErrorCode.INTERNAL_ERROR.getDefaultMessage()), userId);
+            failRun(runId, conversationId, userId, ErrorCode.INTERNAL_ERROR,
+                    ErrorCode.INTERNAL_ERROR.getDefaultMessage());
         }
+    }
+
+    /**
+     * 阶段驱动：首跑从 ROUTING 进入，续跑从断点 phase 进入，各阶段代码只执行一次。
+     *
+     * <p>ROUTING 直答、TOOL 澄清等待会在阶段内部 finishRun 并置 {@code ctx.finished}，
+     * 提前收尾。</p>
+     *
+     * @param ctx   本次执行上下文
+     * @param entry 进入阶段（首跑 ROUTING；续跑为断点阶段）
+     */
+    private void runPhases(RunContext ctx, RunPhase entry) {
+        if (RunPhase.ROUTING.shouldRun(entry)) {
+            phaseRouting(ctx);
+            if (ctx.finished) {
+                return;
+            }
+        }
+        if (RunPhase.TOOL.shouldRun(entry)) {
+            phaseTool(ctx);
+            if (ctx.finished) {
+                return;
+            }
+        }
+        if (RunPhase.SUMMARY.shouldRun(entry)) {
+            phaseSummary(ctx);
+        }
+        phaseAnswer(ctx);
+    }
+
+    /**
+     * 意图识别阶段：判断是否需要工具；直答则提前收尾。
+     * 事件与原实现一致（llm-routing RUNNING/SUCCESS）；阶段末写 phase=TOOL 检查点。
+     */
+    private void phaseRouting(RunContext ctx) {
+        // 意图识别阶段：单独计时，便于前端区分路由、工具、总结各自的耗时
+        List<AgentToolDefinition> tools = agentToolRegistry.getAvailableTools();
+        long llmRoutingStartedAt = System.nanoTime();
+        publish(stepEvent(ctx.runId, ctx.conversationId, "llm-routing", "llm", "意图识别", "RUNNING",
+                "正在判断是否需要调用工具", null), ctx.userId);
+        LlmChatResponse llmResponse = llmClient.chatWithTools(ctx.userMessage, ctx.history, tools);
+        publish(stepEvent(ctx.runId, ctx.conversationId, "llm-routing", "llm", "意图识别", "SUCCESS",
+                Boolean.TRUE.equals(llmResponse.getNeedToolCall()) ? "已规划工具调用" : "无需工具调用",
+                null, elapsedMillis(llmRoutingStartedAt)), ctx.userId);
+
+        // 无需工具：大模型直接给出答案，跳过工具执行与总结阶段
+        if (Boolean.FALSE.equals(llmResponse.getNeedToolCall())) {
+            finishRun(ctx.runId, ctx.conversationId, ctx.userId,
+                    response(llmResponse.getAnswer(), ctx.conversationId, false, List.of(), List.of()));
+            ctx.finished = true;
+            return;
+        }
+
+        List<LlmToolCall> toolCalls = llmResponse.getToolCall();
+        if (toolCalls == null || toolCalls.isEmpty()) {
+            throw new BusinessException(ErrorCode.LLM_CALL_FAILED, "大模型未返回有效的工具调用信息");
+        }
+        ctx.toolCalls = toolCalls;
+        // 检查点：路由完成，phase=TOOL 并保存工具调用计划
+        runService.safeAdvanceToTool(ctx.runId, toolCalls);
+    }
+
+    /**
+     * 工具执行阶段：逐个执行工具；命中澄清则提前收尾。
+     * 事件与原实现一致；阶段末写 phase=SUMMARY 检查点。
+     */
+    private void phaseTool(RunContext ctx) {
+        // 复用感知：续跑时 reusableResults 命中的工具直接复用，首跑为空 Map、行为同原方法
+        ctx.toolResults = executeToolCalls(ctx.runId, ctx.conversationId, ctx.userId,
+                ctx.toolCalls, ctx.userMessage, ctx.reusableResults);
+        checkCancelled(ctx.runId, ctx.conversationId, ctx.userId);
+
+        // 澄清等待分支：工具要求用户从候选项中确认时，
+        // 推送 WAITING_USER 事件并提前结束本轮，等下一条消息恢复
+        AgentChatResponse clarification = findClarification(ctx.toolResults, ctx.conversationId);
+        if (clarification != null) {
+            publish(stepEvent(ctx.runId, ctx.conversationId, "clarification", "clarification", "等待用户确认",
+                    "WAITING_USER", clarification.getAnswer(), Map.of(
+                            "conversationId", clarification.getConversationId(),
+                            "candidates", clarification.getCandidates(),
+                            "needClarification", true)), ctx.userId);
+            finishRun(ctx.runId, ctx.conversationId, ctx.userId, clarification);
+            ctx.finished = true;
+            return;
+        }
+        // 检查点：全部工具已完成，phase=SUMMARY
+        runService.safeAdvancePhase(ctx.runId, RunPhase.SUMMARY);
+    }
+
+    /**
+     * 总结阶段：把工具结果交回大模型生成最终回答。
+     * 事件与原实现一致（llm-summary RUNNING/SUCCESS）；阶段末写 phase=ANSWER 检查点。
+     */
+    private void phaseSummary(RunContext ctx) {
+        long llmSummaryStartedAt = System.nanoTime();
+        publish(stepEvent(ctx.runId, ctx.conversationId, "llm-summary", "llm", "总结结果", "RUNNING",
+                "正在生成最终回答", null), ctx.userId);
+        ctx.finalAnswer = llmClient.summarizeToolResult(
+                ctx.userMessage, ctx.history, ctx.toolCalls, ctx.toolResults);
+        publish(stepEvent(ctx.runId, ctx.conversationId, "llm-summary", "llm", "总结结果", "SUCCESS",
+                "最终回答已生成", null, elapsedMillis(llmSummaryStartedAt)), ctx.userId);
+        // 检查点：总结完成，phase=ANSWER 并保存最终回答
+        runService.safeAdvanceToAnswer(ctx.runId, ctx.finalAnswer);
+    }
+
+    /** 答案阶段：输出最终答案并收尾（含知识来源）。事件与原实现一致。 */
+    private void phaseAnswer(RunContext ctx) {
+        finishRun(ctx.runId, ctx.conversationId, ctx.userId, response(
+                ctx.finalAnswer, ctx.conversationId, false, List.of(),
+                extractKnowledgeSources(ctx.toolResults == null ? List.of() : ctx.toolResults)));
+    }
+
+    /** 构造一次 run 编排的执行上下文（首跑复用结果为空）。 */
+    private RunContext newContext(String runId, String conversationId, Long userId,
+                                  String userMessage, List<ConversationMessage> history) {
+        RunContext ctx = new RunContext();
+        ctx.runId = runId;
+        ctx.conversationId = conversationId;
+        ctx.userId = userId;
+        ctx.userMessage = userMessage;
+        ctx.history = history;
+        ctx.reusableResults = Map.of();
+        return ctx;
+    }
+
+    /**
+     * 标记 run 失败并推送 error 事件（error 事件 data 新增 resumable 键，向后兼容）。
+     * 先落库为 FAILED 再发事件，保证前端收到 error 时 run 表状态已就绪。
+     */
+    private void failRun(String runId, String conversationId, Long userId, ErrorCode code, String message) {
+        // 按 run 当前所处阶段判定是否可续跑（CLARIFY_RESUME 分支永不可续）
+        boolean resumable = runService.safeMarkFailed(
+                runId, runService.currentPhaseOrDefault(runId), code, message);
+        AgentStreamEvent event = errorEvent(runId, conversationId, code.name(), message);
+        event.getData().put("resumable", resumable);
+        publish(event, userId);
+    }
+
+    /** 一次 run 编排的执行上下文（首跑与续跑共用）。 */
+    private static final class RunContext {
+        private String runId;
+        private String conversationId;
+        private Long userId;
+        private String userMessage;
+        /** 多轮历史（首跑来自 beginTurn，续跑来自 loadHistoryForResume）。 */
+        private List<ConversationMessage> history;
+        /** 工具调用计划（ROUTING 产出，续跑时从 tool_plan_json 恢复）。 */
+        private List<LlmToolCall> toolCalls;
+        /** 续跑时按 toolCallId 复用的已成功结果（首跑为空 Map）。 */
+        private Map<String, LlmToolResult> reusableResults = Map.of();
+        /** 工具执行结果（TOOL 产出）。 */
+        private List<LlmToolResult> toolResults;
+        /** 最终回答（SUMMARY 产出，续跑时从 final_answer 恢复）。 */
+        private String finalAnswer;
+        /** 是否已在某阶段内提前收尾（直答/澄清等待）。 */
+        private boolean finished;
     }
 
     /**
@@ -329,6 +445,19 @@ public class AgentChatStreamService {
      */
     private List<LlmToolResult> executeToolCalls(String runId, String conversationId, Long userId,
                                                  List<LlmToolCall> toolCalls, String userQuestion) {
+        // 首跑：无可复用结果，行为与原实现完全一致
+        return executeToolCalls(runId, conversationId, userId, toolCalls, userQuestion, Map.of());
+    }
+
+    /**
+     * 顺序执行工具调用列表（复用感知重载）。
+     *
+     * <p>{@code reusableResults} 命中的工具（续跑时按 toolCallId）直接复用上次成功结果、
+     * 推一条 {@code reused=true} 的 SUCCESS 事件、不重新执行；首跑传空 Map，行为同原方法。</p>
+     */
+    private List<LlmToolResult> executeToolCalls(String runId, String conversationId, Long userId,
+                                                 List<LlmToolCall> toolCalls, String userQuestion,
+                                                 Map<String, LlmToolResult> reusableResults) {
         List<LlmToolResult> toolResults = new ArrayList<>();
         int index = 0;
         for (LlmToolCall toolCall : toolCalls) {
@@ -341,8 +470,21 @@ public class AgentChatStreamService {
                 throw new BusinessException(ErrorCode.LLM_CALL_FAILED, "大模型返回的工具名称为空");
             }
 
-            // 工具开始事件：先推 RUNNING，让前端立即展示正在执行的工具及参数
             String stepId = "tool-" + (++index);
+            // 续跑复用：命中已成功结果则不重新执行，推一条说明来源的 SUCCESS 事件
+            LlmToolResult reused = toolCall.getToolCallId() == null
+                    ? null : reusableResults.get(toolCall.getToolCallId());
+            if (reused != null) {
+                publish(stepEvent(runId, conversationId, stepId, "tool", toolCall.getToolName(),
+                        "SUCCESS", "复用上次成功结果", Map.of(
+                                "toolName", toolCall.getToolName(),
+                                "arguments", getSafeArguments(toolCall),
+                                "success", true, "reused", true)), userId);
+                toolResults.add(reused);
+                continue;
+            }
+
+            // 工具开始事件：先推 RUNNING，让前端立即展示正在执行的工具及参数
             publish(stepEvent(runId, conversationId, stepId, "tool",
                     toolCall.getToolName(), "RUNNING", "正在执行工具", Map.of(
                             "toolName", toolCall.getToolName(),
@@ -392,17 +534,19 @@ public class AgentChatStreamService {
      */
     private void finishRun(String runId, String conversationId, Long userId, AgentChatResponse response) {
         if (response.isNeedClarification()) {
-            // 澄清等待：先落库（标记 needClarification），再以 WAITING_USER 收尾
+            // 澄清等待：先落库（标记 needClarification），再落终态、再以 WAITING_USER 收尾
             agentConversationService.completeTurn(userId, response.getConversationId(), response.getAnswer(),
                     response.getSources(), true);
+            runService.safeMarkWaitingUser(runId);
             publish(runEvent(runId, conversationId, "run_completed", "本轮已结束", "WAITING_USER"), userId);
             return;
         }
 
-        // 正常结束：先把答案分片推送完，再落库、再发 run_completed
+        // 正常结束：先把答案分片推送完，再落库、再落终态、再发 run_completed
         streamAnswer(runId, conversationId, userId, response);
         agentConversationService.completeTurn(userId, response.getConversationId(), response.getAnswer(),
                 response.getSources(), false);
+        runService.safeMarkCompleted(runId);
         publish(runEvent(runId, conversationId, "run_completed", "本轮已结束", "SUCCESS"), userId);
     }
 
