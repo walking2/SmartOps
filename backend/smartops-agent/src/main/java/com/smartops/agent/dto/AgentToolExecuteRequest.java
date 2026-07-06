@@ -12,6 +12,10 @@ import java.util.Map;
 public class AgentToolExecuteRequest {
     /** 一次工具调用的链路 ID；为空时由日志服务生成。 */
     private String traceId;
+    /** 所属流式 run 编号（续跑复用工具结果用；同步链路为空）。 */
+    private String runId;
+    /** 大模型 tool_call_id（续跑时与工具计划精确匹配的复用键；同步链路为空）。 */
+    private String toolCallId;
     /** 对应 Agent 对话中的 conversationId。 */
     private String conversationId;
     /** 当前登录用户；RBAC 未接入时为空并按匿名系统用户记录。 */

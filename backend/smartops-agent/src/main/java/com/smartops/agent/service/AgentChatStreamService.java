@@ -350,6 +350,9 @@ public class AgentChatStreamService {
 
             AgentToolExecuteRequest executeRequest = new AgentToolExecuteRequest();
             executeRequest.setToolName(toolCall.getToolName());
+            // 透传 runId/toolCallId，供工具日志按 run 归集、续跑时按 toolCallId 复用已成功结果
+            executeRequest.setRunId(runId);
+            executeRequest.setToolCallId(toolCall.getToolCallId());
             executeRequest.setConversationId(conversationId);
             executeRequest.setUserId(userId);
             executeRequest.setUserQuestion(userQuestion);

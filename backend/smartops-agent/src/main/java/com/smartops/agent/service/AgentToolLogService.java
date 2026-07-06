@@ -40,6 +40,8 @@ public class AgentToolLogService {
     public AgentToolLog createPending(AgentToolExecuteRequest request, AgentToolDefinition definition) {
         AgentToolLog log = new AgentToolLog();
         log.setTraceId(hasText(request.getTraceId()) ? request.getTraceId() : UUID.randomUUID().toString());
+        log.setRunId(request.getRunId());
+        log.setToolCallId(request.getToolCallId());
         log.setSessionId(request.getConversationId());
         log.setUserId(request.getUserId() == null ? ANONYMOUS_USER_ID : request.getUserId());
         log.setUserQuestion(request.getUserQuestion());
@@ -67,6 +69,8 @@ public class AgentToolLogService {
         log.setExecuteStatus(needsClarification ? "NEED_CLARIFICATION" : "SUCCESS");
         log.setResultSummary(needsClarification ? "工具需要用户澄清参数" : "工具执行成功");
         log.setResultJson(toJson(result));
+        // 记录结果对象类型，续跑复用时据此还原为原始 DTO，保住上层的 instanceof 判断
+        log.setResultType(result == null ? null : result.getClass().getName());
         log.setCostTimeMs(toIntMilliseconds(costTimeMs));
         agentToolLogMapper.updateExecutionResult(log);
     }
@@ -83,6 +87,23 @@ public class AgentToolLogService {
         log.setErrorMessage(safeMessage);
         log.setCostTimeMs(toIntMilliseconds(costTimeMs));
         agentToolLogMapper.updateExecutionResult(log);
+    }
+
+    /**
+     * 查询指定 run 已成功的工具调用日志（续跑时复用结果用）。
+     *
+     * <p>只读、无事务；存储不可用时降级返回空列表，续跑将退化为全量重跑工具，天然安全。</p>
+     *
+     * @param runId 流式 run 编号
+     * @return 该 run 下 execute_status=SUCCESS 且 tool_call_id 非空的日志，按 id 升序
+     */
+    public java.util.List<AgentToolLog> findSuccessResults(String runId) {
+        try {
+            return agentToolLogMapper.selectSuccessByRunId(runId);
+        } catch (org.springframework.dao.DataAccessException exception) {
+            // 存储不可用时不影响续跑，返回空列表即退化为全部工具重跑
+            return java.util.List.of();
+        }
     }
 
     /**

@@ -12,6 +12,10 @@ public class AgentToolLog {
     private Long id;
     /** 链路追踪 ID */
     private String traceId;
+    /** 所属流式 run 编号（续跑复用工具结果用；同步链路为空） */
+    private String runId;
+    /** 大模型 tool_call_id（续跑复用匹配键；同步链路为空） */
+    private String toolCallId;
     /** 所属会话唯一编号 */
     private String sessionId;
     /** 关联的对话消息 ID */
@@ -38,6 +42,8 @@ public class AgentToolLog {
     private String resultSummary;
     /** 结构化结果（JSON 字符串） */
     private String resultJson;
+    /** 结果对象类型全名（续跑时按白名单还原为原始 DTO） */
+    private String resultType;
     /** 执行失败时的错误信息 */
     private String errorMessage;
     /** 调用耗时（毫秒） */

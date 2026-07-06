@@ -5,11 +5,11 @@
     <!-- 工具执行前写入 PENDING，确保异常发生时仍有调用痕迹。 -->
     <insert id="insert" useGeneratedKeys="true" keyProperty="id">
         INSERT INTO agent_tool_log (
-            trace_id, session_id, message_id, user_id, user_question,
+            trace_id, run_id, tool_call_id, session_id, message_id, user_id, user_question,
             tool_name, tool_type, permission_code, permission_passed,
             request_params, normalized_params, execute_status, model_name
         ) VALUES (
-            #{traceId}, #{sessionId}, #{messageId}, #{userId}, #{userQuestion},
+            #{traceId}, #{runId}, #{toolCallId}, #{sessionId}, #{messageId}, #{userId}, #{userQuestion},
             #{toolName}, #{toolType}, #{permissionCode}, #{permissionPassed},
             #{requestParams}, #{normalizedParams}, #{executeStatus}, #{modelName}
         )
@@ -21,8 +21,20 @@
         SET execute_status = #{executeStatus},
             result_summary = #{resultSummary},
             result_json = #{resultJson},
+            result_type = #{resultType},
             error_message = #{errorMessage},
             cost_time_ms = #{costTimeMs}
         WHERE id = #{id}
     </update>
+
+    <!-- 续跑复用：捞取指定 run 已成功的工具结果，按 id 升序（同 tool_call_id 由 Java 侧覆盖取最新）。 -->
+    <select id="selectSuccessByRunId" resultType="com.smartops.agent.domain.AgentToolLog">
+        SELECT id, run_id, tool_call_id, tool_name, execute_status,
+               request_params, result_json, result_type, cost_time_ms
+        FROM agent_tool_log
+        WHERE run_id = #{runId}
+          AND execute_status = 'SUCCESS'
+          AND tool_call_id IS NOT NULL
+        ORDER BY id ASC
+    </select>
 </mapper>
