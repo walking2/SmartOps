@@ -6,6 +6,7 @@ const state = {
   conversationId: localStorage.getItem('smartops_conversation_id') || '',
   runId: localStorage.getItem('smartops_run_id') || '',
   runStatus: 'IDLE',
+  resumable: false,
   lastEventId: Number(localStorage.getItem('smartops_last_event_id') || 0),
   currentRunController: null,
   activeRunBlockId: '',
@@ -27,6 +28,7 @@ const dom = {
   sendBtn: document.getElementById('sendBtn'),
   cancelBtn: document.getElementById('cancelBtn'),
   reconnectBtn: document.getElementById('reconnectBtn'),
+  resumeBtn: document.getElementById('resumeBtn'),
   clearBtn: document.getElementById('clearBtn'),
   newConversationCheckbox: document.getElementById('newConversationCheckbox'),
   statusHint: document.getElementById('statusHint'),
@@ -57,6 +59,7 @@ function bindEvents() {
   dom.chatForm.addEventListener('submit', onChatSubmit);
   dom.cancelBtn.addEventListener('click', onCancelRun);
   dom.reconnectBtn.addEventListener('click', () => reconnectStream(true));
+  dom.resumeBtn.addEventListener('click', () => resumeStream());
   dom.clearBtn.addEventListener('click', clearConversationView);
 }
 
@@ -190,6 +193,8 @@ function getActiveRunBlock() {
 // Start a new streaming request or reconnect to an existing one.
 async function startStream(payload, isReconnect) {
   abortCurrentRun();
+  // 新一轮/重连开始，先清掉上次的续跑标记（重连若重放到 error 事件会重新置位）
+  state.resumable = false;
   const controller = new AbortController();
   state.currentRunController = controller;
   updateRunState('RUNNING', isReconnect ? '正在重连流式会话...' : '正在发起流式对话...');
@@ -341,6 +346,8 @@ function handleStreamEvent(sse) {
       break;
     case 'error':
       if (block) block.status = 'FAILED';
+      // 后端标记 resumable 时允许从断点续跑，展示“继续未完成”按钮
+      state.resumable = event.data?.resumable === true;
       updateRunState('FAILED', event.message || '执行失败');
       stopElapsedTimer();
       renderBlocks();
@@ -520,6 +527,43 @@ async function reconnectStream(manual) {
   await startStream(null, true);
 }
 
+// 从断点续跑一次失败的 run：POST /resume，响应仍是 SSE，复用同一套消费逻辑。
+async function resumeStream() {
+  if (!state.token || !state.runId || !state.resumable) return;
+  abortCurrentRun();
+  state.resumable = false;
+  const controller = new AbortController();
+  state.currentRunController = controller;
+  updateRunState('RUNNING', '正在从断点续跑...');
+  startElapsedTimer();
+  syncControls();
+
+  try {
+    const response = await fetch(
+      `/api/agent/chat/stream/${encodeURIComponent(state.runId)}/resume`,
+      {
+        method: 'POST',
+        headers: { Accept: 'text/event-stream', Authorization: `Bearer ${state.token}` },
+        signal: controller.signal
+      }
+    );
+    if (!response.ok) throw await buildHttpError(response);
+    if (!response.body) throw new Error('浏览器不支持流式读取');
+    await consumeSseStream(response.body, controller.signal);
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    if (error?.status === 401 || error?.code === 'UNAUTHORIZED') logout();
+    // 续跑被后端拒绝（已完成/超次数/过期等）时不再提供续跑入口
+    state.resumable = false;
+    handleStreamFailure(error, false);
+  } finally {
+    if (state.currentRunController === controller) {
+      state.currentRunController = null;
+      syncControls();
+    }
+  }
+}
+
 function handleStreamFailure(error, isReconnect) {
   const message = error?.message || (isReconnect ? '流式重连失败' : '流式对话失败');
   const block = getActiveRunBlock();
@@ -595,6 +639,10 @@ function syncControls() {
   dom.sendBtn.disabled = !loggedIn || running;
   dom.cancelBtn.disabled = !loggedIn || !state.runId || !running;
   dom.reconnectBtn.disabled = !loggedIn || !state.runId || running;
+  // 续跑入口：仅当有失败且可续跑的 run、且当前不在运行中时展示并启用
+  const canResume = loggedIn && Boolean(state.runId) && state.resumable && !running;
+  dom.resumeBtn.classList.toggle('hidden', !canResume);
+  dom.resumeBtn.disabled = !canResume;
 }
 
 function updateRunState(status, hint) {
