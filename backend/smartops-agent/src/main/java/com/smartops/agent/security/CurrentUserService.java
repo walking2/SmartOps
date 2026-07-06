@@ -28,14 +28,30 @@ public class CurrentUserService {
         if (!StringUtils.hasText(permissionCode)) {
             return;
         }
+        if (!hasPermission(permissionCode)) {
+            throw new BusinessException(ErrorCode.FORBIDDEN);
+        }
+    }
+
+    /**
+     * 判断当前登录用户是否持有指定权限码（布尔式，不抛异常）。
+     *
+     * <p>与 {@link #requirePermission} 的区别：后者不满足即抛 FORBIDDEN 中断链路；
+     * 本方法只返回结果，供聚合类操作对多个子权限逐一判断、无权时降级跳过而非整体失败。</p>
+     *
+     * @param permissionCode 权限码；为空视为无需权限，返回 true
+     * @return 持有该权限返回 true，否则 false（含未登录）
+     */
+    public boolean hasPermission(String permissionCode) {
+        // 权限码为空视为公开操作，直接放行
+        if (!StringUtils.hasText(permissionCode)) {
+            return true;
+        }
         Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
-        boolean granted = authentication != null && authentication.isAuthenticated()
+        return authentication != null && authentication.isAuthenticated()
                 && authentication.getAuthorities().stream()
                 .map(GrantedAuthority::getAuthority)
                 .anyMatch(permissionCode::equals);
-        if (!granted) {
-            throw new BusinessException(ErrorCode.FORBIDDEN);
-        }
     }
 
     /**

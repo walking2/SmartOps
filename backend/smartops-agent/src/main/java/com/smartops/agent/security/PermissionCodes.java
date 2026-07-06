@@ -22,6 +22,8 @@ public final class PermissionCodes {
     public static final String TOOL_FINANCE_UNPAID_QUERY = "tool.finance.unpaid.query";
     /** 员工知识库读取权限，控制 QueryKnowledgeBaseTool（知识库检索工具） */
     public static final String KB_EMPLOYEE_READ = "kb.employee.read";
+    /** 运营综合分析权限，控制 AnalyzeOperationStatusTool（多工具联合运营分析工具的调用门槛） */
+    public static final String TOOL_OPERATION_ANALYZE = "tool.operation.analyze";
 
     /** @PreAuthorize 表达式：要求持有库存查询权限 */
     public static final String HAS_STOCK_QUERY = "hasAuthority('" + TOOL_STOCK_QUERY + "')";
