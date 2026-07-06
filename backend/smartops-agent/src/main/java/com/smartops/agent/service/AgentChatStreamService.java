@@ -8,6 +8,8 @@ import com.smartops.agent.common.ErrorCode;
 import com.smartops.agent.common.RunCancelledException;
 import com.smartops.agent.context.PendingToolCallContext;
 import com.smartops.agent.deepseek.dto.LlmToolResult;
+import com.smartops.agent.domain.AgentChatRun;
+import com.smartops.agent.domain.AgentToolLog;
 import com.smartops.agent.dto.AgentChatRequest;
 import com.smartops.agent.dto.AgentChatResponse;
 import com.smartops.agent.dto.AgentStreamEvent;
@@ -32,7 +34,10 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 /**
  * Streaming chat service.
@@ -141,6 +146,19 @@ public class AgentChatStreamService {
             throw new BusinessException(ErrorCode.FORBIDDEN);
         }
 
+        // 僵尸检测：内存已无此 run 但 run 表仍是 RUNNING（服务重启中断），
+        // 标记为可续跑的 FAILED 并补发一条 resumable 的 error 事件，让前端重连即看到“继续”按钮。
+        // 该事件先落库，随后 sendReplay 会把它一并补发给本次重连的 emitter。
+        if (!streamRegistry.isActive(runId)) {
+            AgentChatRun run = safeFindRun(runId);
+            if (run != null && "RUNNING".equals(run.getStatus()) && runService.markInterruptedIfZombie(runId)) {
+                AgentStreamEvent event = errorEvent(runId, run.getSessionId(),
+                        ErrorCode.INTERNAL_ERROR.name(), "服务重启导致会话中断");
+                event.getData().put("resumable", true);
+                publish(event, currentUserId);
+            }
+        }
+
         SseEmitter emitter;
         if (streamRegistry.isActive(runId)) {
             // run 还在执行：挂接到注册器，重放结束后可继续收到新事件；
@@ -183,6 +201,217 @@ public class AgentChatStreamService {
             throw new BusinessException(ErrorCode.FORBIDDEN);
         }
         return streamRegistry.requestCancel(runId);
+    }
+
+    /**
+     * 续跑一次失败的流式 run。
+     *
+     * <p>与 {@link #reconnect} 的区别：reconnect 只重放/挂接仍在执行的 run；resume 针对已 FAILED
+     * （含服务重启中断的僵尸 run），从断点阶段重新驱动编排，新事件继续追加到同一 runId 下。</p>
+     *
+     * <p>并发双防线：DB 乐观锁抢占（{@code tryAcquireForResume}）+ 内存 putIfAbsent（createRun）。</p>
+     *
+     * @param runId 要续跑的流式 run 标识
+     * @return 续跑的 SSE 事件流发射器
+     * @throws BusinessException run 不存在/越权/仍在执行/终态/不满足续跑条件时抛出
+     */
+    public SseEmitter resumeStream(String runId) {
+        Long currentUserId = currentUserService.getUserId();
+        AgentChatRun run = runService.findByRunId(runId);
+        if (run == null) {
+            throw new BusinessException(ErrorCode.INVALID_ARGUMENT, "流式会话不存在");
+        }
+        if (!run.getUserId().equals(currentUserId)) {
+            throw new BusinessException(ErrorCode.FORBIDDEN);
+        }
+        // 仍在执行：应走重连而非续跑
+        if (streamRegistry.isActive(runId)) {
+            throw new BusinessException(ErrorCode.RUN_NOT_RESUMABLE, "该流式会话仍在执行中，请使用重连");
+        }
+        // 僵尸检测：DB=RUNNING 但内存已无此 run（服务重启中断），翻转为可续跑的 FAILED 后重读
+        if ("RUNNING".equals(run.getStatus())) {
+            runService.markInterruptedIfZombie(runId);
+            run = runService.findByRunId(runId);
+        }
+        // 终态差异化拦截，给前端可读文案
+        switch (run.getStatus()) {
+            case "WAITING_USER" -> throw new BusinessException(ErrorCode.RUN_NOT_RESUMABLE,
+                    "该会话正在等待您确认，请直接回复候选项或“取消”");
+            case "CANCELLED" -> throw new BusinessException(ErrorCode.RUN_NOT_RESUMABLE, "已取消的会话不支持续跑");
+            case "COMPLETED" -> throw new BusinessException(ErrorCode.RUN_NOT_RESUMABLE, "该会话已正常完成");
+            default -> { }
+        }
+        // 第一道并发防线：乐观锁抢占（同时校验 resumable / attempt<3 / 30 分钟窗口）
+        if (!runService.tryAcquireForResume(runId)) {
+            throw new BusinessException(ErrorCode.RUN_NOT_RESUMABLE,
+                    "该会话当前不可续跑（可能已被续跑、超过次数上限或已过期）");
+        }
+
+        AgentChatRun acquired = runService.findByRunId(runId);
+        try {
+            // 第二道并发防线：注册器 putIfAbsent（重复 runId 抛 IllegalStateException）
+            return streamRegistry.createRun(runId, acquired.getSessionId(), currentUserId,
+                    () -> processResume(acquired));
+        } catch (IllegalStateException conflict) {
+            // DB 抢占成功但内存已有同名 run：回滚为 FAILED(resumable) 避免状态卡死
+            runService.safeMarkFailed(runId, parsePhase(acquired.getPhase()),
+                    ErrorCode.INTERNAL_ERROR, "续跑并发冲突，请稍后重试");
+            throw new BusinessException(ErrorCode.RUN_NOT_RESUMABLE, "该会话正在被续跑");
+        }
+    }
+
+    /**
+     * 续跑编排（在注册器的异步线程中执行）。
+     *
+     * <p>先推一条 resume 生命周期事件，重建历史与断点上下文（逐级向前回退校验），
+     * 再用与首跑完全相同的 {@link #runPhases} 从断点阶段执行。</p>
+     */
+    private void processResume(AgentChatRun run) {
+        String runId = run.getRunId();
+        String conversationId = run.getSessionId();
+        Long userId = run.getUserId();
+        int attempt = run.getAttempt() == null ? 0 : run.getAttempt();
+
+        // 复用 eventType="step"，避免前端遇到未知事件类型
+        publish(stepEvent(runId, conversationId, "resume", "lifecycle", "断点续跑", "RUNNING",
+                "从断点继续执行（第 " + attempt + " 次尝试）",
+                Map.of("phase", String.valueOf(run.getPhase()), "attempt", attempt)), userId);
+        try {
+            RunContext ctx = newContext(runId, conversationId, userId, run.getUserMessage(), null);
+            // 不重跑 beginTurn：只重建历史（剔除已落库的本轮 USER 消息，缺失则幂等补插）
+            ctx.history = agentConversationService.loadHistoryForResume(userId, conversationId, run.getUserMessage());
+            checkCancelled(runId, conversationId, userId);
+
+            RunPhase entry = parsePhase(run.getPhase());
+            if (entry == RunPhase.CLARIFY_RESUME) {
+                throw new BusinessException(ErrorCode.RUN_NOT_RESUMABLE, "澄清恢复流程不支持断点续跑，请重新提问");
+            }
+            entry = rebuildContextForResume(ctx, run, entry);
+            runPhases(ctx, entry);
+        } catch (RunCancelledException exception) {
+            runService.safeMarkCancelled(runId);
+            publish(runEvent(runId, conversationId, "run_completed", "本轮已取消", "CANCELLED"), userId);
+        } catch (BusinessException exception) {
+            failRun(runId, conversationId, userId, exception.getErrorCode(), exception.getMessage());
+        } catch (Exception exception) {
+            log.error("流式对话续跑失败，runId={}", runId, exception);
+            failRun(runId, conversationId, userId, ErrorCode.INTERNAL_ERROR,
+                    ErrorCode.INTERNAL_ERROR.getDefaultMessage());
+        }
+    }
+
+    /**
+     * 重建断点上下文并确定实际进入阶段。
+     *
+     * <p>逐级向前回退：断点越靠后越依赖前序产出，任一产出缺失/损坏就回退一级重算
+     * （回退只多花一次调用、不会出错）：ANSWER→SUMMARY→TOOL→ROUTING。</p>
+     *
+     * @return 校验后实际可进入的阶段
+     */
+    private RunPhase rebuildContextForResume(RunContext ctx, AgentChatRun run, RunPhase entry) {
+        // ROUTING 断点：从头重跑，无需恢复任何上下文
+        if (entry == RunPhase.ROUTING) {
+            return RunPhase.ROUTING;
+        }
+        // ANSWER 断点且答案完好：直接重放答案，无需工具计划与结果
+        if (entry == RunPhase.ANSWER && StringUtils.hasText(run.getFinalAnswer())) {
+            ctx.finalAnswer = run.getFinalAnswer();
+            return RunPhase.ANSWER;
+        }
+        // 答案丢失的 ANSWER 断点：视同从 SUMMARY 重新生成答案
+        if (entry == RunPhase.ANSWER) {
+            entry = RunPhase.SUMMARY;
+        }
+
+        // TOOL / SUMMARY 都需要工具计划；丢失或损坏则回退重新路由
+        ctx.toolCalls = runService.parseToolPlan(run.getToolPlanJson());
+        if (ctx.toolCalls == null || ctx.toolCalls.isEmpty()) {
+            return RunPhase.ROUTING;
+        }
+        ctx.reusableResults = rehydrateSuccessResults(ctx.runId, ctx.toolCalls);
+
+        if (entry == RunPhase.SUMMARY) {
+            if (ctx.reusableResults.keySet().containsAll(toolCallIds(ctx.toolCalls))) {
+                // 全部结果可复原：按计划顺序组装，直接进 SUMMARY
+                ctx.toolResults = orderByPlan(ctx.toolCalls, ctx.reusableResults);
+                return RunPhase.SUMMARY;
+            }
+            // 结果不全（如日志曾写失败）：回退 TOOL 部分重跑
+            return RunPhase.TOOL;
+        }
+        // TOOL 断点：phaseTool 复用命中的、重跑缺失的
+        return RunPhase.TOOL;
+    }
+
+    /**
+     * 从工具日志复原本 run 已成功的工具结果，按 toolCallId 归并（同键取最新一条 SUCCESS）。
+     * 只保留工具计划中存在的 toolCallId，防脏数据。
+     */
+    private Map<String, LlmToolResult> rehydrateSuccessResults(String runId, List<LlmToolCall> toolCalls) {
+        if (toolCalls == null || toolCalls.isEmpty()) {
+            return Map.of();
+        }
+        Set<String> validIds = toolCallIds(toolCalls);
+        Map<String, LlmToolResult> results = new HashMap<>();
+        // findSuccessResults 按 id 升序返回，覆盖写入即“同 toolCallId 取最新”
+        for (AgentToolLog log : agentToolLogService.findSuccessResults(runId)) {
+            if (log.getToolCallId() == null || !validIds.contains(log.getToolCallId())) {
+                continue;
+            }
+            AgentToolExecuteResult execution = agentToolLogService.toReusableResult(log);
+            LlmToolResult toolResult = new LlmToolResult();
+            toolResult.setToolCallId(log.getToolCallId());
+            toolResult.setToolName(log.getToolName());
+            toolResult.setResult(execution);
+            results.put(log.getToolCallId(), toolResult);
+        }
+        return results;
+    }
+
+    /** 按工具计划顺序组装工具结果列表（跳过缺失项）。 */
+    private List<LlmToolResult> orderByPlan(List<LlmToolCall> toolCalls, Map<String, LlmToolResult> byId) {
+        List<LlmToolResult> ordered = new ArrayList<>();
+        for (LlmToolCall call : toolCalls) {
+            if (call == null) {
+                continue;
+            }
+            LlmToolResult result = byId.get(call.getToolCallId());
+            if (result != null) {
+                ordered.add(result);
+            }
+        }
+        return ordered;
+    }
+
+    /** 提取工具计划中的全部非空 toolCallId。 */
+    private Set<String> toolCallIds(List<LlmToolCall> toolCalls) {
+        return toolCalls.stream()
+                .filter(Objects::nonNull)
+                .map(LlmToolCall::getToolCallId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+    }
+
+    /** 容错读取 run 记录（存储异常时返回 null，不打断重连主流程）。 */
+    private AgentChatRun safeFindRun(String runId) {
+        try {
+            return runService.findByRunId(runId);
+        } catch (Exception exception) {
+            log.warn("读取 run 记录失败，跳过僵尸检测。runId={}", runId, exception);
+            return null;
+        }
+    }
+
+    /** 解析阶段名，非法/为空回退 ROUTING。 */
+    private RunPhase parsePhase(String phase) {
+        if (phase == null) {
+            return RunPhase.ROUTING;
+        }
+        try {
+            return RunPhase.valueOf(phase);
+        } catch (IllegalArgumentException exception) {
+            return RunPhase.ROUTING;
+        }
     }
 
     /**

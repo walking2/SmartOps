@@ -69,6 +69,47 @@ public class AgentConversationService {
     }
 
     /**
+     * 续跑时重建多轮历史（不重跑 {@link #beginTurn}，避免重复插入本轮用户消息）。
+     *
+     * <p>处理：
+     * <ol>
+     *   <li>归属校验同 beginTurn；</li>
+     *   <li>读取最近消息，若末条恰为本轮 USER 消息（首跑已落库），从历史中剔除；</li>
+     *   <li>若末条不是本轮消息（首跑在 beginTurn 落库前即失败），幂等补插本轮 USER 消息，
+     *       保证会话记录完整（补插后仍不计入返回的历史）。</li>
+     * </ol></p>
+     *
+     * @param userId         当前用户 ID
+     * @param conversationId 会话 ID
+     * @param userMessage    本轮用户消息
+     * @return 本轮之前的历史消息列表（不含本轮输入）
+     * @throws BusinessException conversationId 属于其他用户时拒绝访问
+     */
+    @Transactional
+    public List<ConversationMessage> loadHistoryForResume(Long userId, String conversationId, String userMessage) {
+        Long ownerId = mapper.selectSessionUserId(conversationId);
+        if (ownerId != null && !ownerId.equals(userId)) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "无权访问该会话");
+        }
+        List<AgentChatMessage> recent = mapper.selectRecentMessages(
+                conversationId, userId, HISTORY_MESSAGE_LIMIT + 1);
+        boolean currentTurnPersisted = !recent.isEmpty()
+                && "USER".equalsIgnoreCase(recent.get(recent.size() - 1).getRole())
+                && userMessage.equals(recent.get(recent.size() - 1).getContent());
+        if (currentTurnPersisted) {
+            // 末条即首跑已落库的本轮用户消息，从历史中剔除，避免当前问题重复进入模型上下文
+            recent = recent.subList(0, recent.size() - 1);
+        } else {
+            // 首跑在 beginTurn 落库前即失败：幂等补插本轮 USER 消息，保证会话记录完整
+            insertMessage(userId, conversationId, "USER", "CHAT", userMessage, null);
+        }
+        return recent.stream()
+                .map(message -> new ConversationMessage(
+                        message.getRole().toLowerCase(), message.getContent()))
+                .toList();
+    }
+
+    /**
      * 保存最终回答；RAG 来源放入 metadata_json，不混入正文。
      *
      * @param userId         当前用户 ID

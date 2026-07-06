@@ -101,4 +101,20 @@ public class AgentChatController {
                 "cancelRequested", agentChatStreamService.cancel(runId)
         ));
     }
+
+    /**
+     * 续跑一次失败的流式对话。
+     *
+     * 与 reconnect 的区别：reconnect 只重放/挂接仍在执行的 run；resume 针对已 FAILED
+     * （含服务重启中断）的 run，从断点阶段重新驱动编排，新事件继续追加到同一 runId 下，
+     * 前端可沿用原有 SSE 消费逻辑接收。不满足续跑条件（不存在/越权/仍在执行/终态）时
+     * 抛业务异常，由全局异常处理返回错误体。
+     *
+     * @param runId 要续跑的流式运行 ID
+     * @return 续跑的 SSE 事件流发射器
+     */
+    @PostMapping(path = "/chat/stream/{runId}/resume", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter resumeStream(@PathVariable String runId) {
+        return agentChatStreamService.resumeStream(runId);
+    }
 }

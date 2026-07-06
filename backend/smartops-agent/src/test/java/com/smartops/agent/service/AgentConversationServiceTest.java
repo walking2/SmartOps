@@ -71,6 +71,48 @@ class AgentConversationServiceTest {
                         && saved.getMetadataJson().contains("\"chunkId\":7")));
     }
 
+    /** 给定末条恰为本轮 USER 消息（首跑已落库），续跑重建历史时应剔除本轮消息且不重复插入。 */
+    @Test
+    void resumeHistoryDropsAlreadyPersistedCurrentTurn() {
+        AgentChatMessage prevUser = message("USER", "上一轮问题");
+        AgentChatMessage prevAssistant = message("ASSISTANT", "上一轮回答");
+        AgentChatMessage currentUser = message("USER", "本轮问题");
+        when(mapper.selectSessionUserId("session-1")).thenReturn(10L);
+        when(mapper.selectRecentMessages("session-1", 10L, 21))
+                .thenReturn(List.of(prevUser, prevAssistant, currentUser));
+
+        List<ConversationMessage> history = service.loadHistoryForResume(10L, "session-1", "本轮问题");
+
+        assertEquals(List.of(
+                new ConversationMessage("user", "上一轮问题"),
+                new ConversationMessage("assistant", "上一轮回答")), history);
+        verify(mapper, never()).insertMessage(any());
+    }
+
+    /** 给定首跑在落库前即失败（末条非本轮消息），续跑重建历史时应幂等补插本轮 USER 消息。 */
+    @Test
+    void resumeHistoryReinsertsMissingCurrentTurn() {
+        AgentChatMessage prevAssistant = message("ASSISTANT", "上一轮回答");
+        when(mapper.selectSessionUserId("session-1")).thenReturn(10L);
+        when(mapper.selectRecentMessages("session-1", 10L, 21))
+                .thenReturn(List.of(prevAssistant));
+
+        List<ConversationMessage> history = service.loadHistoryForResume(10L, "session-1", "本轮问题");
+
+        assertEquals(List.of(new ConversationMessage("assistant", "上一轮回答")), history);
+        verify(mapper).insertMessage(argThat(saved ->
+                "USER".equals(saved.getRole()) && "本轮问题".equals(saved.getContent())));
+    }
+
+    /** 给定会话属于其他用户，续跑重建历史时应拒绝访问。 */
+    @Test
+    void resumeHistoryRejectsOtherUsersSession() {
+        when(mapper.selectSessionUserId("session-1")).thenReturn(999L);
+
+        assertThrows(com.smartops.agent.common.BusinessException.class,
+                () -> service.loadHistoryForResume(10L, "session-1", "本轮问题"));
+    }
+
     /** 构造指定角色与内容的会话消息，简化测试数据准备。 */
     private AgentChatMessage message(String role, String content) {
         AgentChatMessage message = new AgentChatMessage();
