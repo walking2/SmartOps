@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.smartops.agent.mapper.AgentChatRunMapper">
+    <!-- 创建 run：初始 RUNNING/ROUTING，attempt=1。 -->
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO agent_chat_run (
+            run_id, session_id, user_id, user_message, status, phase, attempt
+        ) VALUES (
+            #{runId}, #{sessionId}, #{userId}, #{userMessage}, 'RUNNING', 'ROUTING', 1
+        )
+    </insert>
+
+    <select id="selectByRunId" resultType="com.smartops.agent.domain.AgentChatRun">
+        SELECT id, run_id, session_id, user_id, user_message, status, phase,
+               tool_plan_json, final_answer, error_code, error_message, resumable,
+               attempt, finish_time, create_time, update_time
+        FROM agent_chat_run
+        WHERE run_id = #{runId}
+        LIMIT 1
+    </select>
+
+    <!-- 阶段检查点：只允许推进 RUNNING 中的 run，终态后到达的迟到写入被自然忽略。
+         tool_plan_json / final_answer 传 null 时用 COALESCE 保留原值。 -->
+    <update id="updatePhase">
+        UPDATE agent_chat_run
+        SET phase = #{phase},
+            tool_plan_json = COALESCE(#{toolPlanJson}, tool_plan_json),
+            final_answer = COALESCE(#{finalAnswer}, final_answer)
+        WHERE run_id = #{runId} AND status = 'RUNNING'
+    </update>
+
+    <update id="markTerminal">
+        UPDATE agent_chat_run
+        SET status = #{status}, resumable = 0, finish_time = NOW()
+        WHERE run_id = #{runId} AND status = 'RUNNING'
+    </update>
+
+    <update id="markFailed">
+        UPDATE agent_chat_run
+        SET status = 'FAILED', error_code = #{errorCode}, error_message = #{errorMessage},
+            resumable = #{resumable}, finish_time = NOW()
+        WHERE run_id = #{runId} AND status = 'RUNNING'
+    </update>
+
+    <!-- 并发续跑的第一道防线：状态条件即乐观锁，同时校验次数上限与时效窗口。
+         影响行数 0 表示状态不符/已被抢占/超次数/已过期。 -->
+    <update id="tryAcquireForResume">
+        UPDATE agent_chat_run
+        SET status = 'RUNNING', attempt = attempt + 1,
+            error_code = NULL, error_message = NULL, resumable = 0, finish_time = NULL
+        WHERE run_id = #{runId}
+          AND status = 'FAILED'
+          AND resumable = 1
+          AND attempt &lt; #{maxAttempt}
+          AND finish_time &gt;= #{earliestFinishTime}
+    </update>
+
+    <!-- 僵尸检测：条件 UPDATE 保证真正在执行的 run 不会被误标（调用前已用内存 isActive 过滤）。 -->
+    <update id="markInterrupted">
+        UPDATE agent_chat_run
+        SET status = 'FAILED', error_code = #{errorCode}, error_message = #{errorMessage},
+            resumable = 1, finish_time = NOW()
+        WHERE run_id = #{runId} AND status = 'RUNNING'
+    </update>
+</mapper>

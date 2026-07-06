@@ -21,7 +21,11 @@ public enum ErrorCode {
     /** 数据库访问异常（500）。 */
     DATABASE_ERROR(HttpStatus.INTERNAL_SERVER_ERROR, "数据访问失败"),
     /** 未分类的服务端内部错误，兜底错误码（500）。 */
-    INTERNAL_ERROR(HttpStatus.INTERNAL_SERVER_ERROR, "服务暂时不可用，请稍后重试");
+    INTERNAL_ERROR(HttpStatus.INTERNAL_SERVER_ERROR, "服务暂时不可用，请稍后重试"),
+    /** 流式会话被用户主动取消（409）。 */
+    RUN_CANCELLED(HttpStatus.CONFLICT, "流式会话已取消"),
+    /** 流式会话当前不满足续跑条件（409）。 */
+    RUN_NOT_RESUMABLE(HttpStatus.CONFLICT, "该流式会话当前不可续跑");
 
     /** 该错误码对应的 HTTP 状态码。 */
     private final HttpStatus httpStatus;
