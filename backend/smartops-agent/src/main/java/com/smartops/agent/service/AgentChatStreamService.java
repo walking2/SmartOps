@@ -5,6 +5,7 @@ import com.smartops.agent.agent.AgentToolRegistry;
 import com.smartops.agent.agent.client.LlmClient;
 import com.smartops.agent.common.BusinessException;
 import com.smartops.agent.common.ErrorCode;
+import com.smartops.agent.common.RunCancelledException;
 import com.smartops.agent.context.PendingToolCallContext;
 import com.smartops.agent.deepseek.dto.LlmToolResult;
 import com.smartops.agent.dto.AgentChatRequest;
@@ -257,14 +258,10 @@ public class AgentChatStreamService {
 
             finishRun(runId, conversationId, userId, response(
                     finalAnswer, conversationId, false, List.of(), extractKnowledgeSources(toolResults)));
+        } catch (RunCancelledException exception) {
+            // 取消信号：专用异常类型，按正常结束（CANCELLED）收尾，不算错误
+            publish(runEvent(runId, conversationId, "run_completed", "本轮已取消", "CANCELLED"), userId);
         } catch (BusinessException exception) {
-            // 取消通过抛出特定 BusinessException 中断执行流，
-            // 这里识别后按正常结束（CANCELLED）收尾，不算错误
-            if (ErrorCode.INVALID_ARGUMENT.equals(exception.getErrorCode())
-                    && "流式会话已取消".equals(exception.getMessage())) {
-                publish(runEvent(runId, conversationId, "run_completed", "本轮已取消", "CANCELLED"), userId);
-                return;
-            }
             publish(errorEvent(runId, conversationId, exception.getErrorCode().name(), exception.getMessage()), userId);
         } catch (Exception exception) {
             // 兜底异常：只对外暴露通用错误文案，详细堆栈记录到日志
@@ -446,7 +443,8 @@ public class AgentChatStreamService {
         if (streamRegistry.isCancelRequested(runId)) {
             publish(stepEvent(runId, conversationId, "cancel", "lifecycle", "已取消",
                     "CANCELLED", "本次流式会话已取消", null), userId);
-            throw new BusinessException(ErrorCode.INVALID_ARGUMENT, "流式会话已取消");
+            // 抛专用取消信号，由 processRun 识别后按 CANCELLED 收尾（替代原“错误码+中文串”判定）
+            throw new RunCancelledException();
         }
     }
 

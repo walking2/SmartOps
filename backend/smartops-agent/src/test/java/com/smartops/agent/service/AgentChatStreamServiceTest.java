@@ -49,11 +49,13 @@ class AgentChatStreamServiceTest {
     private final AgentChatStepMapper stepMapper = mock(AgentChatStepMapper.class);
 
     private AgentChatStreamService streamService;
+    // 用 spy 包裹真实注册器，既保留 emitter 挂接/广播的真实行为，又能按需桩化取消标记
+    private AgentChatStreamRegistry registry;
 
     /** 构造被测流式服务：注入同线程执行器使异步流程同步完成，并让步骤落库时自动生成递增主键。 */
     @BeforeEach
     void setUp() {
-        AgentChatStreamRegistry registry = new AgentChatStreamRegistry(new InlineAsyncTaskExecutor());
+        registry = Mockito.spy(new AgentChatStreamRegistry(new InlineAsyncTaskExecutor()));
         AgentChatStepService stepService = new AgentChatStepService(stepMapper, registry, new ObjectMapper());
         streamService = new AgentChatStreamService(
                 agentToolRegistry,
@@ -98,6 +100,32 @@ class AgentChatStreamServiceTest {
         verify(stepMapper, atLeastOnce()).insert(captor.capture());
         List<String> eventTypes = captor.getAllValues().stream().map(AgentChatStep::getEventType).toList();
         assertThat(eventTypes).contains("run_started", "step", "answer_delta", "answer_completed", "run_completed");
+    }
+
+    /** 给定运行前即已请求取消，当发起流式对话时，应发出 CANCELLED 收尾事件且不触发 LLM 路由。 */
+    @Test
+    void cancelledRunShouldFinishAsCancelledWithoutRouting() {
+        when(currentUserService.getUserId()).thenReturn(100L);
+        when(agentConversationService.beginTurn(eq(100L), anyString(), eq("今天库存怎么样")))
+                .thenReturn(List.<ConversationMessage>of());
+        when(agentClarificationService.getPendingContext(anyString())).thenReturn((PendingToolCallContext) null);
+        // 桩化取消标记为 true：首个取消检查点（beginTurn 之后、路由之前）即中止
+        Mockito.doReturn(true).when(registry).isCancelRequested(anyString());
+
+        AgentChatRequest request = new AgentChatRequest();
+        request.setMessage("今天库存怎么样");
+
+        streamService.startStream(request);
+
+        // 取消在路由前生效，不应调用大模型
+        Mockito.verifyNoInteractions(llmClient);
+        ArgumentCaptor<AgentChatStep> captor = ArgumentCaptor.forClass(AgentChatStep.class);
+        verify(stepMapper, atLeastOnce()).insert(captor.capture());
+        List<AgentChatStep> steps = captor.getAllValues();
+        // 应产生一条 CANCELLED 状态事件，且以 run_completed 收尾
+        assertThat(steps).anyMatch(step -> "CANCELLED".equals(step.getStatus()));
+        assertThat(steps.stream().map(AgentChatStep::getEventType).toList())
+                .contains("run_started", "run_completed");
     }
 
     /** 给定当前用户与流式会话的归属用户不一致，当尝试重连该会话时，应抛出业务异常拒绝访问。 */
