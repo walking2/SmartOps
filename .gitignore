@@ -1,0 +1,30 @@
+# Maven 构建产物
+target/
+**/target/
+
+# 项目内置的本地 Maven 仓库（体积大，不入库）
+.m2-repository/
+
+# IDE
+.idea/
+*.iws
+*.iml
+*.ipr
+.vscode/
+.settings/
+.classpath
+.project
+
+# 日志与临时文件
+*.log
+*.tmp
+
+# Word 临时锁文件
+~$*.docx
+
+# 误装的 npm 依赖（如再次出现）
+node_modules/
+
+# OS
+.DS_Store
+Thumbs.db

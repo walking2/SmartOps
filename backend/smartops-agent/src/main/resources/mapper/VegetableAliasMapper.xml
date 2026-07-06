@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper
+        PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="com.smartops.agent.mapper.VegetableAliasMapper">
+
+    <select id="queryActiveAliasByAliasName" resultType="com.smartops.agent.dto.VegetableAliasDTO">
+        SELECT
+        standard_name AS standardName,
+        alias_name AS aliasName,
+        category AS category,
+        default_unit AS defaultUnit,
+        is_primary AS isPrimary
+        FROM vegetable_alias
+        WHERE alias_name = #{aliasName}
+        AND status = 'ACTIVE'
+        ORDER BY is_primary DESC, standard_name ASC
+    </select>
+
+</mapper>

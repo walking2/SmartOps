@@ -1,0 +1,46 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: smartops-agent
+
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://localhost:3306/smartops_agent?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    username: root
+    password: root
+
+  thymeleaf:
+    cache: false
+    prefix: classpath:/templates/
+    suffix: .html
+    mode: HTML
+    encoding: UTF-8
+
+mybatis:
+  mapper-locations: classpath:mapper/*.xml
+  configuration:
+    map-underscore-to-camel-case: true
+    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
+
+logging:
+  level:
+    com.smartops.agent: debug
+smartops:
+  llm:
+    deepseek:
+      base-url: https://api.deepseek.com
+      api-key: ${SMARTOPS_DEEPSEEK_API_KEY:}
+      model: deepseek-v4-pro
+      temperature: 0.2
+  security:
+    jwt:
+      issuer: smartops-agent
+      secret: ${SMARTOPS_JWT_SECRET:smartops-dev-jwt-secret-change-before-production}
+      access-token-ttl: 60m
+  rag:
+    base-url: http://localhost:11434
+    embedding-model: qwen3-embedding:0.6b
+    qdrant-url: http://localhost:6333
+    collection-name: smartops_kb

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SmartOps Agent Chat</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="app-shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <h1>SmartOps</h1>
+      <p>Agent 流式对话台</p>
+    </div>
+
+    <section class="panel" id="authPanel">
+      <div class="panel-header">
+        <h2>登录</h2>
+        <button id="logoutBtn" class="ghost-button" hidden>退出</button>
+      </div>
+
+      <form id="loginForm" class="stack-form">
+        <label>
+          <span>用户名</span>
+          <input id="usernameInput" name="username" autocomplete="username" placeholder="请输入用户名" required>
+        </label>
+        <label>
+          <span>密码</span>
+          <input id="passwordInput" name="password" type="password" autocomplete="current-password" placeholder="请输入密码" required>
+        </label>
+        <button type="submit" class="primary-button">登录</button>
+      </form>
+
+      <div id="userCard" class="user-card hidden"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2>会话信息</h2>
+      </div>
+      <dl class="meta-list">
+        <div><dt>conversationId</dt><dd id="conversationIdValue">-</dd></div>
+        <div><dt>runId</dt><dd id="runIdValue">-</dd></div>
+        <div><dt>状态</dt><dd id="runStatusValue">IDLE</dd></div>
+        <div><dt>最后事件</dt><dd id="lastEventIdValue">-</dd></div>
+      </dl>
+      <div class="panel-actions">
+        <button id="reconnectBtn" class="secondary-button" disabled>断线重连</button>
+        <button id="cancelBtn" class="danger-button" disabled>取消当前运行</button>
+        <button id="clearBtn" class="ghost-button">清空界面</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2>当前运行耗时</h2>
+        <span id="elapsedBadge" class="badge">0.0s</span>
+      </div>
+      <div class="subtle-text">当前页面已改为“每条用户提问下面展示本轮步骤过程”。</div>
+    </section>
+  </aside>
+
+  <main class="chat-main">
+    <section class="panel chat-panel">
+      <div class="panel-header chat-header">
+        <div>
+          <h2>对话</h2>
+          <p id="statusHint" class="subtle-text">请先登录，然后开始对话。</p>
+        </div>
+      </div>
+
+      <div id="messagesContainer" class="messages-container">
+        <div class="message assistant-message system-message">
+          <div class="message-role">系统</div>
+          <div class="message-content">欢迎使用 SmartOps Agent。每次提问下方都会展示本轮工具步骤与最终回答。</div>
+        </div>
+      </div>
+
+      <div id="clarificationBar" class="clarification-bar hidden">
+        <div class="clarification-title">待确认候选项</div>
+        <div id="clarificationCandidates" class="candidate-list"></div>
+      </div>
+
+      <form id="chatForm" class="chat-form">
+        <textarea id="messageInput" rows="3" placeholder="请输入你的问题，例如：帮我查今天库存" required></textarea>
+        <div class="chat-actions">
+          <label class="checkbox-row">
+            <input id="newConversationCheckbox" type="checkbox">
+            <span>新开会话</span>
+          </label>
+          <button type="submit" id="sendBtn" class="primary-button" disabled>发送</button>
+        </div>
+      </form>
+    </section>
+  </main>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

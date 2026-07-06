@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper
+        PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!--
+    采购汇总 Mapper XML。
+
+    注意：
+    namespace 必须和 PurchaseSummaryMapper 接口全限定名一致。
+-->
+<mapper namespace="com.smartops.agent.mapper.PurchaseSummaryMapper">
+
+    <!--
+        查询采购汇总。
+
+        当前按 purchase_table 表写。
+
+        如果你的 SmartOps 当前采购表不是 purchase_table，
+        只需要修改这里的表名和字段名即可。
+
+        当前使用字段：
+        1. purchase_time    采购时间
+        2. vegetable_type   菜品名称
+        3. quantity         采购数量
+        4. purchase_unit    采购单位
+        5. total_amount     采购总金额
+        6. supplier         供应商
+    -->
+    <select id="queryPurchaseSummary"
+            resultType="com.smartops.agent.purchase.dto.PurchaseSummaryItem">
+
+        SELECT
+        vegetable_type AS vegetableName,
+        COUNT(*) AS recordCount,
+        COALESCE(SUM(quantity), 0) AS totalQuantity,
+        MAX(purchase_unit) AS purchaseUnit,
+        COALESCE(SUM(total_amount), 0) AS totalAmount,
+        COUNT(DISTINCT supplier) AS supplierCount
+        FROM purchase_table
+        WHERE 1 = 1
+
+        <if test="startTime != null">
+            AND purchase_time &gt;= #{startTime}
+        </if>
+
+        <if test="endTime != null">
+            AND purchase_time &lt;= #{endTime}
+        </if>
+
+        <if test="vegetableName != null and vegetableName != ''">
+            AND vegetable_type = #{vegetableName}
+        </if>
+
+        GROUP BY vegetable_type
+        ORDER BY totalAmount DESC
+
+    </select>
+
+</mapper>

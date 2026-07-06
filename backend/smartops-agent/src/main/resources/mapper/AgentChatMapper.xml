@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.smartops.agent.mapper.AgentChatMapper">
+    <!-- 在读取或写入消息前校验会话所有者，防止通过猜测 conversationId 越权。 -->
+    <select id="selectSessionUserId" resultType="java.lang.Long">
+        SELECT user_id
+        FROM agent_chat_session
+        WHERE session_id = #{sessionId}
+        LIMIT 1
+    </select>
+
+    <insert id="upsertSession" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO agent_chat_session (
+            session_id, user_id, title, business_scene, status, last_message_time
+        ) VALUES (
+            #{sessionId}, #{userId}, #{title}, #{businessScene}, #{status}, NOW()
+        )
+        ON DUPLICATE KEY UPDATE last_message_time = NOW(), update_time = NOW()
+    </insert>
+
+    <insert id="insertMessage" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO agent_chat_message (
+            session_id, user_id, role, message_type, content, metadata_json, model_name
+        ) VALUES (
+            #{sessionId}, #{userId}, #{role}, #{messageType}, #{content},
+            #{metadataJson}, #{modelName}
+        )
+    </insert>
+
+    <!-- 内层截取最新消息，外层恢复为模型需要的时间正序。 -->
+    <select id="selectRecentMessages" resultType="com.smartops.agent.domain.AgentChatMessage">
+        SELECT id, session_id, user_id, role, message_type, content,
+               metadata_json, model_name, create_time
+        FROM (
+            SELECT id, session_id, user_id, role, message_type, content,
+                   metadata_json, model_name, create_time
+            FROM agent_chat_message
+            WHERE session_id = #{sessionId}
+              AND user_id = #{userId}
+              AND role IN ('USER', 'ASSISTANT')
+            ORDER BY id DESC
+            LIMIT #{limit}
+        ) recent
+        ORDER BY id ASC
+    </select>
+</mapper>

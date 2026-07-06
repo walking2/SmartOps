@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.smartops.agent.mapper.BusinessOperationMapper">
+
+    <!-- 直接汇总采购表的财务权威字段，不通过明细关联，避免重复计账。 -->
+    <select id="querySupplierPayable"
+            resultType="com.smartops.agent.business.dto.SupplierPayableItem">
+        SELECT supplier AS supplierName,
+               COUNT(*) AS purchaseCount,
+               COALESCE(SUM(payable_amount), 0) AS payableAmount,
+               COALESCE(SUM(paid_amount), 0) AS paidAmount,
+               COALESCE(SUM(unpaid_amount), 0) AS unpaidAmount,
+               MAX(purchase_time) AS lastPurchaseTime
+        FROM purchase_table
+        WHERE supplier IS NOT NULL AND supplier != ''
+        <if test="startTime != null">AND purchase_time &gt;= #{startTime}</if>
+        <if test="endTime != null">AND purchase_time &lt;= #{endTime}</if>
+        <if test="supplierName != null and supplierName != ''">AND supplier = #{supplierName}</if>
+        GROUP BY supplier
+        ORDER BY unpaidAmount DESC, payableAmount DESC
+        LIMIT #{limit}
+    </select>
+
+    <!-- 中转站当前数量按入库/退货增加、出库/损耗减少的统一口径计算。 -->
+    <select id="queryTransferStationStock"
+            resultType="com.smartops.agent.business.dto.TransferStationStockItem">
+        SELECT operation_vegetable_type AS vegetableName,
+               COALESCE(SUM(CASE WHEN operation_type = '入库' THEN actual_quantity ELSE 0 END), 0) AS inboundQuantity,
+               COALESCE(SUM(CASE WHEN operation_type = '出库' THEN actual_quantity ELSE 0 END), 0) AS outboundQuantity,
+               COALESCE(SUM(CASE WHEN operation_type = '退货' THEN actual_quantity ELSE 0 END), 0) AS returnQuantity,
+               COALESCE(SUM(damaged_quantity), 0) AS damagedQuantity,
+               COALESCE(SUM(CASE
+                   WHEN operation_type IN ('入库', '退货') THEN actual_quantity
+                   WHEN operation_type IN ('出库', '损耗') THEN -actual_quantity
+                   ELSE 0 END), 0) AS currentQuantity,
+               COALESCE(SUM(CASE WHEN operation_type = '出库' THEN receivable_amount ELSE 0 END), 0) AS receivableAmount,
+               COALESCE(SUM(CASE WHEN operation_type = '出库' THEN received_amount ELSE 0 END), 0) AS receivedAmount,
+               COALESCE(SUM(CASE WHEN operation_type = '出库' THEN unreceived_amount ELSE 0 END), 0) AS unreceivedAmount
+        FROM transfer_station_table
+        WHERE 1 = 1
+        <if test="startTime != null">AND operation_time &gt;= #{startTime}</if>
+        <if test="endTime != null">AND operation_time &lt;= #{endTime}</if>
+        <if test="vegetableName != null and vegetableName != ''">
+            AND operation_vegetable_type = #{vegetableName}
+        </if>
+        GROUP BY operation_vegetable_type
+        ORDER BY currentQuantity DESC
+    </select>
+
+    <!-- 先按来源聚合，再按菜品合并，防止仓库与中转站记录相互放大。 -->
+    <select id="analyzeDamageLoss"
+            resultType="com.smartops.agent.business.dto.DamageLossItem">
+        SELECT vegetableName,
+               SUM(stockLossQuantity) AS stockLossQuantity,
+               SUM(transferLossQuantity) AS transferLossQuantity,
+               SUM(stockLossQuantity + transferLossQuantity) AS totalLossQuantity,
+               SUM(operationQuantity) AS operationQuantity,
+               CASE WHEN SUM(operationQuantity) = 0 THEN 0
+                    ELSE ROUND(SUM(stockLossQuantity + transferLossQuantity) / SUM(operationQuantity) * 100, 2)
+               END AS lossRate
+        FROM (
+            SELECT operation_vegetable_type AS vegetableName,
+                   COALESCE(SUM(damaged_quantity), 0) AS stockLossQuantity,
+                   0 AS transferLossQuantity,
+                   COALESCE(SUM(operation_quantity), 0) AS operationQuantity
+            FROM stock_table
+            WHERE 1 = 1
+            <if test="startTime != null">AND operation_time &gt;= #{startTime}</if>
+            <if test="endTime != null">AND operation_time &lt;= #{endTime}</if>
+            <if test="vegetableName != null and vegetableName != ''">
+                AND operation_vegetable_type = #{vegetableName}
+            </if>
+            GROUP BY operation_vegetable_type
+            UNION ALL
+            SELECT operation_vegetable_type AS vegetableName,
+                   0 AS stockLossQuantity,
+                   COALESCE(SUM(damaged_quantity), 0) AS transferLossQuantity,
+                   COALESCE(SUM(operation_quantity), 0) AS operationQuantity
+            FROM transfer_station_table
+            WHERE 1 = 1
+            <if test="startTime != null">AND operation_time &gt;= #{startTime}</if>
+            <if test="endTime != null">AND operation_time &lt;= #{endTime}</if>
+            <if test="vegetableName != null and vegetableName != ''">
+                AND operation_vegetable_type = #{vegetableName}
+            </if>
+            GROUP BY operation_vegetable_type
+        ) loss_data
+        GROUP BY vegetableName
+        HAVING totalLossQuantity &gt; 0
+        ORDER BY totalLossQuantity DESC, lossRate DESC
+    </select>
+
+    <!-- 规则表为权威阈值；只返回触发预警的库存。 -->
+    <select id="queryStockWarning"
+            resultType="com.smartops.agent.business.dto.StockWarningItem">
+        SELECT stock.vegetableName,
+               stock.currentQuantity,
+               rule.min_quantity AS minQuantity,
+               rule.max_quantity AS maxQuantity,
+               GREATEST(rule.target_quantity - stock.currentQuantity, 0) AS suggestedReplenishment,
+               CASE WHEN stock.currentQuantity &lt; rule.min_quantity THEN 'LOW'
+                    WHEN stock.currentQuantity &gt; rule.max_quantity THEN 'HIGH'
+               END AS warningType,
+               CASE WHEN stock.currentQuantity &lt; rule.min_quantity THEN '库存不足，建议补货'
+                    WHEN stock.currentQuantity &gt; rule.max_quantity THEN '库存过高，请关注周转'
+               END AS warningMessage
+        FROM (
+            SELECT operation_vegetable_type AS vegetableName,
+                   SUM(CASE
+                       WHEN operation_type IN ('入库', '退货') THEN actual_quantity
+                       WHEN operation_type IN ('出库', '损耗') THEN -actual_quantity
+                       ELSE 0 END) AS currentQuantity
+            FROM stock_table
+            GROUP BY operation_vegetable_type
+        ) stock
+        INNER JOIN stock_warning_rule rule
+                ON rule.vegetable_name = stock.vegetableName AND rule.status = 'ACTIVE'
+        WHERE (stock.currentQuantity &lt; rule.min_quantity OR stock.currentQuantity &gt; rule.max_quantity)
+        <if test="vegetableName != null and vegetableName != ''">
+            AND stock.vegetableName = #{vegetableName}
+        </if>
+        <if test="warningType == 'LOW'">AND stock.currentQuantity &lt; rule.min_quantity</if>
+        <if test="warningType == 'HIGH'">AND stock.currentQuantity &gt; rule.max_quantity</if>
+        ORDER BY CASE WHEN stock.currentQuantity &lt; rule.min_quantity THEN 0 ELSE 1 END,
+                 suggestedReplenishment DESC
+    </select>
+</mapper>

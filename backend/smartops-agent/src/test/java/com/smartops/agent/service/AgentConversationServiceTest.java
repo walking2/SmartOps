@@ -1,0 +1,81 @@
+package com.smartops.agent.service;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.smartops.agent.domain.AgentChatMessage;
+import com.smartops.agent.domain.AgentChatSession;
+import com.smartops.agent.dto.ConversationMessage;
+import com.smartops.agent.knowledge.dto.KnowledgeSourceDTO;
+import com.smartops.agent.mapper.AgentChatMapper;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.junit.jupiter.api.extension.ExtendWith;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+/**
+ * AgentConversationService 会话管理服务的单元测试：验证回合开始时的历史加载顺序与回合结束时的来源元数据落库。
+ */
+@ExtendWith(MockitoExtension.class)
+class AgentConversationServiceTest {
+    @Mock private AgentChatMapper mapper;
+    private AgentConversationService service;
+
+    /** 使用 mock 的会话 Mapper 构造被测服务。 */
+    @BeforeEach
+    void setUp() {
+        service = new AgentConversationService(mapper, new ObjectMapper());
+    }
+
+    /** 给定会话已有历史消息，当开始新回合时，应先校验归属并读取历史，再保存本次用户消息（顺序敏感）。 */
+    @Test
+    void loadsCurrentSessionHistoryBeforeSavingUserMessage() {
+        AgentChatMessage user = message("USER", "first question");
+        AgentChatMessage assistant = message("ASSISTANT", "first answer");
+        when(mapper.selectSessionUserId("session-1")).thenReturn(null);
+        when(mapper.selectRecentMessages("session-1", 10L, 20))
+                .thenReturn(List.of(user, assistant));
+
+        List<ConversationMessage> history = service.beginTurn(10L, "session-1", "follow up");
+
+        assertEquals(List.of(
+                new ConversationMessage("user", "first question"),
+                new ConversationMessage("assistant", "first answer")), history);
+        InOrder order = inOrder(mapper);
+        order.verify(mapper).selectSessionUserId("session-1");
+        order.verify(mapper).upsertSession(any(AgentChatSession.class));
+        order.verify(mapper).selectRecentMessages("session-1", 10L, 20);
+        order.verify(mapper).insertMessage(argThat(saved ->
+                "USER".equals(saved.getRole()) && "follow up".equals(saved.getContent())));
+    }
+
+    /** 给定回答携带知识来源，当完成回合时，助手消息应以 RAG 类型落库并将来源序列化进元数据 JSON。 */
+    @Test
+    void savesAssistantSourcesAsMetadata() {
+        KnowledgeSourceDTO source = new KnowledgeSourceDTO();
+        source.setReference("source-1");
+        source.setChunkId(7L);
+
+        service.completeTurn(10L, "session-1", "answer", List.of(source), false);
+
+        verify(mapper).insertMessage(argThat(saved ->
+                "ASSISTANT".equals(saved.getRole())
+                        && "RAG".equals(saved.getMessageType())
+                        && saved.getMetadataJson().contains("source-1")
+                        && saved.getMetadataJson().contains("\"chunkId\":7")));
+    }
+
+    /** 构造指定角色与内容的会话消息，简化测试数据准备。 */
+    private AgentChatMessage message(String role, String content) {
+        AgentChatMessage message = new AgentChatMessage();
+        message.setRole(role);
+        message.setContent(content);
+        return message;
+    }
+}

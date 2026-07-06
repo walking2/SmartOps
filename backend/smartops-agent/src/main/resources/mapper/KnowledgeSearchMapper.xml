@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.smartops.agent.mapper.KnowledgeSearchMapper">
+    <!--
+        基础版使用标题和分块正文 LIKE 检索。
+        只读取当前生效版本、有效分块和非敏感内容，为 RBAC 接入前提供安全边界。
+    -->
+    <select id="search" resultType="com.smartops.agent.knowledge.dto.KnowledgeSearchItem">
+        SELECT d.id AS documentId,
+               v.id AS versionId,
+               c.id AS chunkId,
+               d.title,
+               c.chunk_title AS chunkTitle,
+               c.chunk_text AS content,
+               d.doc_type AS docType,
+               COALESCE(c.department, d.department) AS department,
+               c.version,
+               c.source_page AS sourcePage,
+               c.source_section AS sourceSection,
+               (CASE WHEN d.title LIKE CONCAT('%', #{keyword}, '%') THEN 30 ELSE 0 END
+                + CASE WHEN c.chunk_title LIKE CONCAT('%', #{keyword}, '%') THEN 20 ELSE 0 END
+                + CASE WHEN c.chunk_text LIKE CONCAT('%', #{keyword}, '%') THEN 10 ELSE 0 END) AS relevanceScore
+        FROM kb_document d
+        INNER JOIN kb_document_version v
+                ON v.document_id = d.id
+               AND v.version = d.current_version
+               AND v.status = 'ACTIVE'
+               AND (v.effective_time IS NULL OR v.effective_time &lt;= NOW())
+               AND (v.expired_time IS NULL OR v.expired_time &gt; NOW())
+        INNER JOIN kb_document_chunk c
+                ON c.version_id = v.id
+               AND c.status = 'ACTIVE'
+        WHERE d.status = 'ACTIVE'
+          AND c.security_level IN ('PUBLIC', 'NORMAL')
+          AND (d.title LIKE CONCAT('%', #{keyword}, '%')
+               OR d.description LIKE CONCAT('%', #{keyword}, '%')
+               OR c.chunk_title LIKE CONCAT('%', #{keyword}, '%')
+               OR c.chunk_text LIKE CONCAT('%', #{keyword}, '%'))
+        <if test="docType != null and docType != ''">
+            AND d.doc_type = #{docType}
+        </if>
+        <if test="department != null and department != ''">
+            AND COALESCE(c.department, d.department) = #{department}
+        </if>
+        ORDER BY relevanceScore DESC, d.update_time DESC, c.chunk_index ASC
+        LIMIT #{limit}
+    </select>
+
+    <!--
+        向量索引的数据源仍由 MySQL 管理，但这里只读取正文和元数据；
+        生成后的向量及检索索引全部写入 Qdrant。
+    -->
+    <select id="listActiveChunks" resultType="com.smartops.agent.rag.KnowledgeVectorRecord">
+        SELECT d.id AS documentId,
+               v.id AS versionId,
+               c.id AS chunkId,
+               d.title,
+               c.chunk_title AS chunkTitle,
+               c.chunk_text AS content,
+               d.doc_type AS docType,
+               COALESCE(c.department, d.department) AS department,
+               c.version,
+               c.source_page AS sourcePage,
+               c.source_section AS sourceSection
+        FROM kb_document d
+        INNER JOIN kb_document_version v
+                ON v.document_id = d.id
+               AND v.version = d.current_version
+               AND v.status = 'ACTIVE'
+               AND (v.effective_time IS NULL OR v.effective_time &lt;= NOW())
+               AND (v.expired_time IS NULL OR v.expired_time &gt; NOW())
+        INNER JOIN kb_document_chunk c
+                ON c.version_id = v.id
+               AND c.status = 'ACTIVE'
+        WHERE d.status = 'ACTIVE'
+          AND c.security_level IN ('PUBLIC', 'NORMAL')
+        ORDER BY d.id, c.chunk_index
+        LIMIT #{limit}
+    </select>
+</mapper>

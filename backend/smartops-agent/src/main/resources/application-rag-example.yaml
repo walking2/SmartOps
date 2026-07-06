@@ -1,0 +1,12 @@
+# RAG 本地开发配置示例。复制需要覆盖的字段到 application-local.yaml，
+# 不要在仓库中提交任何云端 API Key。
+smartops:
+  rag:
+    enabled: true
+    base-url: http://localhost:11434
+    embedding-model: qwen3-embedding:0.6b
+    qdrant-url: http://localhost:6333
+    collection-name: smartops_kb
+    score-threshold: 0.35
+    vector-weight: 0.7
+    keyword-weight: 0.3

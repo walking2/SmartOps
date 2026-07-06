@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper
+        PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="com.smartops.agent.mapper.StockMapper">
+
+    <select id="queryCurrentStock" resultType="com.smartops.agent.dto.CurrentStockDTO">
+        SELECT
+        operation_vegetable_type AS vegetableName,
+
+        SUM(CASE
+        WHEN operation_type = '入库' THEN actual_quantity
+        ELSE 0
+        END) AS totalInQuantity,
+
+        SUM(CASE
+        WHEN operation_type = '出库' THEN actual_quantity
+        ELSE 0
+        END) AS totalOutQuantity,
+
+        SUM(CASE
+        WHEN operation_type = '损耗' THEN actual_quantity
+        ELSE 0
+        END) AS totalLossQuantity,
+
+        SUM(CASE
+        WHEN operation_type = '退货' THEN actual_quantity
+        ELSE 0
+        END) AS totalReturnQuantity,
+
+        SUM(CASE
+        WHEN operation_type = '入库' THEN actual_quantity
+        WHEN operation_type = '退货' THEN actual_quantity
+        WHEN operation_type = '出库' THEN -actual_quantity
+        WHEN operation_type = '损耗' THEN -actual_quantity
+        ELSE 0
+        END) AS currentQuantity
+
+        FROM stock_table
+        GROUP BY operation_vegetable_type
+        ORDER BY currentQuantity DESC
+    </select>
+
+    <select id="queryCurrentStockByVegetableName" resultType="com.smartops.agent.dto.CurrentStockDTO" >
+        SELECT
+        operation_vegetable_type AS vegetableName,
+
+        SUM(CASE
+        WHEN operation_type = '入库' THEN actual_quantity
+        ELSE 0
+        END) AS totalInQuantity,
+
+        SUM(CASE
+        WHEN operation_type = '出库' THEN actual_quantity
+        ELSE 0
+        END) AS totalOutQuantity,
+
+        SUM(CASE
+        WHEN operation_type = '损耗' THEN actual_quantity
+        ELSE 0
+        END) AS totalLossQuantity,
+
+        SUM(CASE
+        WHEN operation_type = '退货' THEN actual_quantity
+        ELSE 0
+        END) AS totalReturnQuantity,
+
+        SUM(CASE
+        WHEN operation_type = '入库' THEN actual_quantity
+        WHEN operation_type = '退货' THEN actual_quantity
+        WHEN operation_type = '出库' THEN -actual_quantity
+        WHEN operation_type = '损耗' THEN -actual_quantity
+        ELSE 0
+        END) AS currentQuantity
+
+        FROM stock_table  where operation_vegetable_type=#{vegetableName}
+        GROUP BY operation_vegetable_type
+        ORDER BY currentQuantity DESC
+    </select>
+
+</mapper>
