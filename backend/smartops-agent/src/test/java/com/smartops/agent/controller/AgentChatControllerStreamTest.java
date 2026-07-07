@@ -1,13 +1,17 @@
 package com.smartops.agent.controller;
 
 import com.smartops.agent.common.GlobalExceptionHandler;
+import com.smartops.agent.dto.AgentSessionSummaryDTO;
 import com.smartops.agent.security.CurrentUserService;
 import com.smartops.agent.security.SecurityConfig;
 import com.smartops.agent.security.SecurityErrorHandler;
 import com.smartops.agent.security.SystemUserDetailsService;
 import com.smartops.agent.service.AgentChatService;
 import com.smartops.agent.service.AgentChatStreamService;
+import com.smartops.agent.service.AgentConversationService;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.context.annotation.Import;
@@ -21,6 +25,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -55,6 +60,9 @@ class AgentChatControllerStreamTest {
 
     @MockitoBean
     private AgentChatStreamService agentChatStreamService;
+
+    @MockitoBean
+    private AgentConversationService agentConversationService;
 
     @MockitoBean
     private SystemUserDetailsService systemUserDetailsService;
@@ -101,5 +109,36 @@ class AgentChatControllerStreamTest {
                 .andExpect(jsonPath("$.code").value("SUCCESS"))
                 .andExpect(jsonPath("$.data.runId").value("run-1"))
                 .andExpect(jsonPath("$.data.cancelRequested").value(true));
+    }
+
+    /** 给定已认证用户，当查询会话列表时，应返回该用户的会话摘要。 */
+    @Test
+    void listSessionsShouldReturnUserSessions() throws Exception {
+        AgentSessionSummaryDTO summary = new AgentSessionSummaryDTO();
+        summary.setSessionId("sess-1");
+        summary.setTitle("库存问题");
+        when(agentConversationService.listSessions(100L)).thenReturn(List.of(summary));
+
+        mockMvc.perform(get("/api/agent/sessions")
+                        .with(jwt().jwt(jwt -> jwt.subject("100"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("SUCCESS"))
+                .andExpect(jsonPath("$.data[0].sessionId").value("sess-1"))
+                .andExpect(jsonPath("$.data[0].title").value("库存问题"));
+
+        verify(agentConversationService).listSessions(100L);
+    }
+
+    /** 给定已认证用户，当删除会话时，应委托软删除并返回删除结果。 */
+    @Test
+    void deleteSessionShouldReturnDeletedPayload() throws Exception {
+        mockMvc.perform(delete("/api/agent/sessions/sess-1")
+                        .with(jwt().jwt(jwt -> jwt.subject("100"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("SUCCESS"))
+                .andExpect(jsonPath("$.data.sessionId").value("sess-1"))
+                .andExpect(jsonPath("$.data.deleted").value(true));
+
+        verify(agentConversationService).deleteSession(100L, "sess-1");
     }
 }

@@ -44,4 +44,22 @@
         ) recent
         ORDER BY id ASC
     </select>
+
+    <!-- 会话列表：某用户未删除会话，按最后消息时间倒序（用 idx_user_id / idx_last_message_time）。 -->
+    <select id="selectSessionsByUser" resultType="com.smartops.agent.domain.AgentChatSession">
+        SELECT id, session_id, user_id, title, business_scene, status,
+               last_message_time, create_time
+        FROM agent_chat_session
+        WHERE user_id = #{userId}
+          AND status &lt;&gt; 'DELETED'
+        ORDER BY last_message_time DESC
+        LIMIT #{limit}
+    </select>
+
+    <!-- 软删除会话：状态置 DELETED，WHERE 带 user_id 防越权删他人会话。 -->
+    <update id="softDeleteSession">
+        UPDATE agent_chat_session
+        SET status = 'DELETED', update_time = NOW()
+        WHERE session_id = #{sessionId} AND user_id = #{userId}
+    </update>
 </mapper>

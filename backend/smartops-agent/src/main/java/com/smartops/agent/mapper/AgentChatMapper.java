@@ -29,4 +29,20 @@ public interface AgentChatMapper {
     List<AgentChatMessage> selectRecentMessages(@Param("sessionId") String sessionId,
                                                 @Param("userId") Long userId,
                                                 @Param("limit") int limit);
+
+    /**
+     * 查询某用户未删除的会话列表，按最后消息时间倒序。
+     *
+     * @param userId 用户 ID
+     * @param limit  最多返回的会话数
+     */
+    List<AgentChatSession> selectSessionsByUser(@Param("userId") Long userId,
+                                                @Param("limit") int limit);
+
+    /**
+     * 软删除会话（状态置 DELETED），WHERE 带 user_id 防越权。
+     *
+     * @return 影响行数（0 表示会话不存在或不属于该用户）
+     */
+    int softDeleteSession(@Param("sessionId") String sessionId, @Param("userId") Long userId);
 }

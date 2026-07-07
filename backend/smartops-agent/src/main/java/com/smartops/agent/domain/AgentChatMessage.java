@@ -2,6 +2,8 @@ package com.smartops.agent.domain;
 
 import lombok.Data;
 
+import java.time.LocalDateTime;
+
 /**
  * Agent 对话消息实体，对应数据库表 agent_chat_message。
  * 记录会话中用户与助手往来的每一条消息。
@@ -24,4 +26,6 @@ public class AgentChatMessage {
     private String metadataJson;
     /** 生成该消息所用的模型名称 */
     private String modelName;
+    /** 消息创建时间 */
+    private LocalDateTime createTime;
 }

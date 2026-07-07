@@ -1,11 +1,15 @@
 package com.smartops.agent.service;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.smartops.agent.common.BusinessException;
 import com.smartops.agent.common.ErrorCode;
 import com.smartops.agent.domain.AgentChatMessage;
 import com.smartops.agent.domain.AgentChatSession;
+import com.smartops.agent.dto.AgentChatMessageDTO;
+import com.smartops.agent.dto.AgentSessionSummaryDTO;
 import com.smartops.agent.dto.ConversationMessage;
 import com.smartops.agent.knowledge.dto.KnowledgeSourceDTO;
 import com.smartops.agent.mapper.AgentChatMapper;
@@ -27,6 +31,10 @@ public class AgentConversationService {
 
     /** 历史消息条数上限：最近 20 条（即约 10 轮问答）。 */
     private static final int HISTORY_MESSAGE_LIMIT = 20;
+    /** 会话列表返回上限。 */
+    private static final int SESSION_LIST_LIMIT = 50;
+    /** 历史回放一次拉取的消息条数上限。 */
+    private static final int HISTORY_VIEW_LIMIT = 200;
 
     /** 会话与消息表 Mapper。 */
     private final AgentChatMapper mapper;
@@ -127,6 +135,100 @@ public class AgentConversationService {
         String metadata = sources == null || sources.isEmpty()
                 ? null : toJson(Map.of("sources", sources));
         insertMessage(userId, conversationId, "ASSISTANT", type, answer, metadata);
+    }
+
+    /**
+     * 列出当前用户的历史会话（未删除，按最后消息时间倒序，最多 {@link #SESSION_LIST_LIMIT} 个）。
+     *
+     * @param userId 当前用户 ID
+     * @return 会话摘要列表
+     */
+    @Transactional(readOnly = true)
+    public List<AgentSessionSummaryDTO> listSessions(Long userId) {
+        return mapper.selectSessionsByUser(userId, SESSION_LIST_LIMIT).stream()
+                .map(this::toSessionSummary)
+                .toList();
+    }
+
+    /**
+     * 查询某会话的历史问答消息（含知识来源）供前端回放。
+     *
+     * @param userId    当前用户 ID
+     * @param sessionId 会话 ID
+     * @return 按时间正序的历史消息列表
+     * @throws BusinessException 会话不存在或不属于当前用户
+     */
+    @Transactional(readOnly = true)
+    public List<AgentChatMessageDTO> getSessionHistory(Long userId, String sessionId) {
+        requireSessionOwner(userId, sessionId);
+        return mapper.selectRecentMessages(sessionId, userId, HISTORY_VIEW_LIMIT).stream()
+                .map(this::toMessageDto)
+                .toList();
+    }
+
+    /**
+     * 软删除会话（状态置 DELETED，消息记录保留）。
+     *
+     * @param userId    当前用户 ID
+     * @param sessionId 会话 ID
+     * @throws BusinessException 会话不存在或不属于当前用户
+     */
+    @Transactional
+    public void deleteSession(Long userId, String sessionId) {
+        requireSessionOwner(userId, sessionId);
+        mapper.softDeleteSession(sessionId, userId);
+    }
+
+    /** 会话归属校验：不存在报参数错误，非本人报 FORBIDDEN。 */
+    private void requireSessionOwner(Long userId, String sessionId) {
+        Long ownerId = mapper.selectSessionUserId(sessionId);
+        if (ownerId == null) {
+            throw new BusinessException(ErrorCode.INVALID_ARGUMENT, "会话不存在");
+        }
+        if (!ownerId.equals(userId)) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "无权访问该会话");
+        }
+    }
+
+    /** 会话实体转列表摘要 DTO（不暴露 userId）。 */
+    private AgentSessionSummaryDTO toSessionSummary(AgentChatSession session) {
+        AgentSessionSummaryDTO dto = new AgentSessionSummaryDTO();
+        dto.setSessionId(session.getSessionId());
+        dto.setTitle(session.getTitle());
+        dto.setBusinessScene(session.getBusinessScene());
+        dto.setStatus(session.getStatus());
+        dto.setLastMessageTime(session.getLastMessageTime());
+        dto.setCreateTime(session.getCreateTime());
+        return dto;
+    }
+
+    /** 消息实体转 DTO，并从 metadata_json 解析知识来源。 */
+    private AgentChatMessageDTO toMessageDto(AgentChatMessage message) {
+        AgentChatMessageDTO dto = new AgentChatMessageDTO();
+        dto.setId(message.getId());
+        dto.setRole(message.getRole());
+        dto.setMessageType(message.getMessageType());
+        dto.setContent(message.getContent());
+        dto.setSources(parseSources(message.getMetadataJson()));
+        dto.setCreateTime(message.getCreateTime());
+        return dto;
+    }
+
+    /** 从 metadata_json 的 "sources" 节点解析知识来源；无或解析失败返回空列表。 */
+    private List<KnowledgeSourceDTO> parseSources(String metadataJson) {
+        if (metadataJson == null || metadataJson.isBlank()) {
+            return List.of();
+        }
+        try {
+            JsonNode sources = objectMapper.readTree(metadataJson).get("sources");
+            if (sources == null || !sources.isArray()) {
+                return List.of();
+            }
+            return objectMapper.convertValue(sources, new TypeReference<List<KnowledgeSourceDTO>>() {
+            });
+        } catch (Exception exception) {
+            return List.of();
+        }
     }
 
     /** 插入一条会话消息记录（USER / ASSISTANT 通用）。 */

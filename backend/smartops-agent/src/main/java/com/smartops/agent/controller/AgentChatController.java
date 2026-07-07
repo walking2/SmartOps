@@ -1,12 +1,17 @@
 package com.smartops.agent.controller;
 
 import com.smartops.agent.common.ApiResponse;
+import com.smartops.agent.dto.AgentChatMessageDTO;
 import com.smartops.agent.dto.AgentChatRequest;
 import com.smartops.agent.dto.AgentChatResponse;
+import com.smartops.agent.dto.AgentSessionSummaryDTO;
+import com.smartops.agent.security.CurrentUserService;
 import com.smartops.agent.service.AgentChatService;
 import com.smartops.agent.service.AgentChatStreamService;
+import com.smartops.agent.service.AgentConversationService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -17,6 +22,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -37,6 +43,12 @@ public class AgentChatController {
 
     /** Agent 流式对话服务，负责 SSE 推送、事件缓存、断线重连与取消。 */
     private final AgentChatStreamService agentChatStreamService;
+
+    /** 会话持久化服务：会话列表、历史消息、软删除。 */
+    private final AgentConversationService agentConversationService;
+
+    /** 当前登录用户服务：会话相关接口按登录用户隔离数据。 */
+    private final CurrentUserService currentUserService;
 
     /**
      * 同步对话接口。
@@ -116,5 +128,39 @@ public class AgentChatController {
     @PostMapping(path = "/chat/stream/{runId}/resume", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter resumeStream(@PathVariable String runId) {
         return agentChatStreamService.resumeStream(runId);
+    }
+
+    /**
+     * 列出当前登录用户的历史会话（未删除，按最后活动时间倒序，最多 50 个）。
+     *
+     * @return 会话摘要列表
+     */
+    @GetMapping("/sessions")
+    public ApiResponse<List<AgentSessionSummaryDTO>> listSessions() {
+        return ApiResponse.success(agentConversationService.listSessions(currentUserService.getUserId()));
+    }
+
+    /**
+     * 查询某会话的历史问答消息（含知识来源），供前端切换会话时回放。
+     *
+     * @param sessionId 会话 ID
+     * @return 按时间正序的历史消息列表
+     */
+    @GetMapping("/sessions/{sessionId}/messages")
+    public ApiResponse<List<AgentChatMessageDTO>> getSessionHistory(@PathVariable String sessionId) {
+        return ApiResponse.success(
+                agentConversationService.getSessionHistory(currentUserService.getUserId(), sessionId));
+    }
+
+    /**
+     * 软删除会话（状态置 DELETED，从列表中隐藏；消息记录保留）。
+     *
+     * @param sessionId 会话 ID
+     * @return sessionId 及删除结果
+     */
+    @DeleteMapping("/sessions/{sessionId}")
+    public ApiResponse<Map<String, Object>> deleteSession(@PathVariable String sessionId) {
+        agentConversationService.deleteSession(currentUserService.getUserId(), sessionId);
+        return ApiResponse.success(Map.of("sessionId", sessionId, "deleted", true));
     }
 }

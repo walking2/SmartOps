@@ -55,5 +55,9 @@ class MapperXmlParsingTest {
                 "com.smartops.agent.mapper.AgentChatRunMapper.selectByRunId"));
         assertTrue(configuration.hasStatement(
                 "com.smartops.agent.mapper.AgentToolLogMapper.selectSuccessByRunId"));
+        assertTrue(configuration.hasStatement(
+                "com.smartops.agent.mapper.AgentChatMapper.selectSessionsByUser"));
+        assertTrue(configuration.hasStatement(
+                "com.smartops.agent.mapper.AgentChatMapper.softDeleteSession"));
     }
 }
