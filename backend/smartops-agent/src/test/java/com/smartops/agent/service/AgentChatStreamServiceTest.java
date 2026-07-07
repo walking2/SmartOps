@@ -108,8 +108,14 @@ class AgentChatStreamServiceTest {
 
         ArgumentCaptor<AgentChatStep> captor = ArgumentCaptor.forClass(AgentChatStep.class);
         verify(stepMapper, atLeastOnce()).insert(captor.capture());
-        List<String> eventTypes = captor.getAllValues().stream().map(AgentChatStep::getEventType).toList();
+        List<AgentChatStep> steps = captor.getAllValues();
+        List<String> eventTypes = steps.stream().map(AgentChatStep::getEventType).toList();
         assertThat(eventTypes).contains("run_started", "step", "answer_delta", "answer_completed", "run_completed");
+        // answer 步骤应补发一条 step SUCCESS 事件闭合卡片并带耗时（stepId=answer）
+        assertThat(steps).anyMatch(step -> "step".equals(step.getEventType())
+                && "answer".equals(step.getStepId())
+                && "SUCCESS".equals(step.getStatus())
+                && step.getCostTimeMs() != null);
     }
 
     /** 给定工具路径正常执行，当发起流式对话时，应按 create→tool→summary→answer→completed 顺序写阶段检查点。 */

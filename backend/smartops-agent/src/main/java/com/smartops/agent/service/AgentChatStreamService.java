@@ -795,7 +795,9 @@ public class AgentChatStreamService {
 
         // 空答案无需分片，直接推完成事件
         if (answer.isBlank()) {
-            publish(answerCompletedEvent(runId, conversationId, response, elapsedMillis(answerStartedAt)), userId);
+            long costTimeMs = elapsedMillis(answerStartedAt);
+            publish(answerCompletedEvent(runId, conversationId, response, costTimeMs), userId);
+            publishAnswerStepCompleted(runId, conversationId, userId, costTimeMs);
             return;
         }
 
@@ -808,7 +810,21 @@ public class AgentChatStreamService {
         }
 
         // 完成事件携带完整答案，前端即使漏收 delta 也能据此纠偏
-        publish(answerCompletedEvent(runId, conversationId, response, elapsedMillis(answerStartedAt)), userId);
+        long costTimeMs = elapsedMillis(answerStartedAt);
+        publish(answerCompletedEvent(runId, conversationId, response, costTimeMs), userId);
+        publishAnswerStepCompleted(runId, conversationId, userId, costTimeMs);
+    }
+
+    /**
+     * 答案输出完成后补发一条 answer 步骤的 SUCCESS 事件。
+     *
+     * <p>answer_completed 事件用于更新回答气泡，但 eventType 非 step、前端不会更新步骤卡片，
+     * 导致"输出答案"卡片停在 RUNNING 且无耗时。此处补一条同 stepId 的 step SUCCESS 事件，
+     * 让前端按 stepId 归并后把卡片置为 SUCCESS 并显示耗时。</p>
+     */
+    private void publishAnswerStepCompleted(String runId, String conversationId, Long userId, long costTimeMs) {
+        publish(stepEvent(runId, conversationId, "answer", "answer", "输出答案", "SUCCESS",
+                "最终回答输出完成", null, costTimeMs), userId);
     }
 
     /**
