@@ -342,3 +342,54 @@ button:disabled { opacity: 0.48; cursor: not-allowed; }
   .message { max-width: 100%; }
   .run-thread { margin-left: 0; }
 }
+
+/* 历史会话列表 */
+.conversation-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 320px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.conversation-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  cursor: pointer;
+  background: transparent;
+  transition: background 0.15s, border-color 0.15s;
+}
+.conversation-item:hover { background: #1b2536; }
+.conversation-item.active { border-color: var(--primary); background: rgba(59, 130, 246, 0.12); }
+.conversation-item .conv-body { flex: 1; min-width: 0; }
+.conversation-item .conv-title {
+  font-size: 13px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.conversation-item .conv-time {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.conversation-item .conv-delete {
+  flex: none;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 6px;
+}
+.conversation-item .conv-delete:hover { color: var(--danger); background: rgba(239, 68, 68, 0.12); }
+.conversation-empty { color: var(--muted); font-size: 12px; padding: 6px 2px; }

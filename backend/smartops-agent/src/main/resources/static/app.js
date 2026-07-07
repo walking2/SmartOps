@@ -14,7 +14,8 @@ const state = {
   clarificationCandidates: [],
   elapsedStartedAt: null,
   elapsedTimer: null,
-  blocks: []
+  blocks: [],
+  sessions: []
 };
 
 const dom = {
@@ -30,6 +31,8 @@ const dom = {
   reconnectBtn: document.getElementById('reconnectBtn'),
   resumeBtn: document.getElementById('resumeBtn'),
   clearBtn: document.getElementById('clearBtn'),
+  conversationList: document.getElementById('conversationList'),
+  newConversationBtn: document.getElementById('newConversationBtn'),
   newConversationCheckbox: document.getElementById('newConversationCheckbox'),
   statusHint: document.getElementById('statusHint'),
   messagesContainer: document.getElementById('messagesContainer'),
@@ -49,8 +52,11 @@ function bootstrap() {
   renderUserCard();
   renderMeta();
   renderBlocks();
+  renderSessions();
   updateAuthState();
   updateRunState('IDLE', '请先登录，然后开始对话。');
+  // 已有登录态（刷新页面）时加载历史会话列表
+  if (state.token && state.user) loadSessions();
 }
 
 function bindEvents() {
@@ -61,6 +67,21 @@ function bindEvents() {
   dom.reconnectBtn.addEventListener('click', () => reconnectStream(true));
   dom.resumeBtn.addEventListener('click', () => resumeStream());
   dom.clearBtn.addEventListener('click', clearConversationView);
+  dom.newConversationBtn.addEventListener('click', startNewConversation);
+  // 会话列表用事件委托：点列表项切换会话，点删除按钮软删除
+  dom.conversationList.addEventListener('click', onConversationListClick);
+}
+
+function onConversationListClick(event) {
+  const item = event.target.closest('.conversation-item');
+  if (!item) return;
+  const sessionId = item.dataset.sessionId;
+  if (event.target.closest('.conv-delete')) {
+    event.stopPropagation();
+    deleteConversation(sessionId);
+    return;
+  }
+  switchConversation(sessionId);
 }
 
 async function onLoginSubmit(event) {
@@ -95,6 +116,7 @@ async function onLoginSubmit(event) {
     updateAuthState();
     updateRunState('IDLE', '登录成功，可以开始提问。');
     showToast('登录成功');
+    loadSessions();
   } catch (error) {
     handleApiError(error, '登录失败');
   } finally {
@@ -112,6 +134,7 @@ function logout() {
   state.runStatus = 'IDLE';
   state.answerBuffer = '';
   state.activeRunBlockId = '';
+  state.sessions = [];
   hideClarification();
   stopElapsedTimer();
 
@@ -123,6 +146,7 @@ function logout() {
 
   renderUserCard();
   renderMeta();
+  renderSessions();
   updateAuthState();
   updateRunState('IDLE', '你已退出登录。');
 }
@@ -343,6 +367,8 @@ function handleStreamEvent(sse) {
       break;
     case 'run_completed':
       finishRun(event.status || 'SUCCESS');
+      // 本轮结束后刷新会话列表：新会话/更新的标题冒到顶部并刷新高亮
+      loadSessions();
       break;
     case 'error':
       if (block) block.status = 'FAILED';
@@ -602,6 +628,147 @@ function clearConversationView() {
   updateRunState('IDLE', '界面已清空。');
   renderBlocks();
   syncControls();
+}
+
+// ===== 历史会话列表 / 回放 / 软删除 =====
+
+// 拉取当前用户的会话列表并渲染。
+async function loadSessions() {
+  if (!state.token) return;
+  try {
+    const response = await fetchJson('/api/agent/sessions');
+    state.sessions = unwrapApiResponse(response) || [];
+    renderSessions();
+  } catch (error) {
+    // 列表加载失败不打断主流程，仅提示
+    handleApiError(error, '加载会话列表失败');
+  }
+}
+
+function renderSessions() {
+  if (!dom.conversationList) return;
+  if (!state.sessions.length) {
+    dom.conversationList.innerHTML = '<li class="conversation-empty">暂无历史会话</li>';
+    return;
+  }
+  dom.conversationList.innerHTML = state.sessions.map(session => {
+    const active = session.sessionId === state.conversationId ? ' active' : '';
+    const title = session.title || '(未命名会话)';
+    return `
+      <li class="conversation-item${active}" data-session-id="${escapeHtmlAttr(session.sessionId)}">
+        <div class="conv-body">
+          <div class="conv-title">${escapeHtml(title)}</div>
+          <div class="conv-time">${escapeHtml(formatSessionTime(session.lastMessageTime))}</div>
+        </div>
+        <button class="conv-delete" title="删除会话" aria-label="删除会话">×</button>
+      </li>`;
+  }).join('');
+}
+
+// 切换到某个历史会话：拉取其历史消息并回放到聊天区。
+async function switchConversation(sessionId) {
+  if (!sessionId || !state.token) return;
+  abortCurrentRun();
+  stopElapsedTimer();
+  state.conversationId = sessionId;
+  state.runId = '';
+  state.lastEventId = 0;
+  localStorage.setItem('smartops_conversation_id', sessionId);
+  localStorage.removeItem('smartops_run_id');
+  localStorage.removeItem('smartops_last_event_id');
+  state.blocks = [];
+  state.activeRunBlockId = '';
+  state.answerBuffer = '';
+  hideClarification();
+
+  try {
+    const response = await fetchJson(`/api/agent/sessions/${encodeURIComponent(sessionId)}/messages`);
+    const messages = unwrapApiResponse(response) || [];
+    state.blocks = messagesToBlocks(messages);
+  } catch (error) {
+    handleApiError(error, '加载历史消息失败');
+  }
+  updateRunState('IDLE', '已切换到历史会话。');
+  renderBlocks();
+  renderMeta();
+  renderSessions();
+}
+
+// 开新会话：清空 conversationId 与界面。
+function startNewConversation() {
+  abortCurrentRun();
+  stopElapsedTimer();
+  resetConversationState();
+  state.blocks = [];
+  state.activeRunBlockId = '';
+  state.answerBuffer = '';
+  hideClarification();
+  updateRunState('IDLE', '已开启新会话。');
+  renderBlocks();
+  renderSessions();
+  dom.messageInput.focus();
+}
+
+async function deleteConversation(sessionId) {
+  if (!sessionId || !state.token) return;
+  if (!window.confirm('确定删除该会话？')) return;
+  try {
+    const response = await fetchJson(`/api/agent/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE'
+    });
+    unwrapApiResponse(response);
+    showToast('会话已删除');
+    // 删除的是当前会话则清屏开新会话
+    if (sessionId === state.conversationId) startNewConversation();
+    await loadSessions();
+  } catch (error) {
+    handleApiError(error, '删除会话失败');
+  }
+}
+
+// 把后端返回的历史消息（USER/ASSISTANT 交替）配对成聊天 block。
+function messagesToBlocks(messages) {
+  const blocks = [];
+  let current = null;
+  for (const message of messages) {
+    if (message.role === 'USER') {
+      current = newHistoryBlock(message.id, message.content);
+      blocks.push(current);
+    } else if (message.role === 'ASSISTANT') {
+      if (!current) {
+        current = newHistoryBlock(message.id, '');
+        blocks.push(current);
+      }
+      current.assistantMessage = message.content || '';
+      current.sources = message.sources || [];
+      current = null;
+    }
+  }
+  return blocks;
+}
+
+function newHistoryBlock(messageId, userMessage) {
+  return {
+    id: `hist-${messageId}`,
+    userMessage,
+    assistantMessage: '',
+    sources: [],
+    steps: [],
+    stepMap: {},
+    status: 'SUCCESS',
+    runId: '',
+    conversationId: state.conversationId,
+    createdAt: Date.now()
+  };
+}
+
+// 会话时间显示：ISO 字符串转本地简短格式，无值时占位。
+function formatSessionTime(iso) {
+  if (!iso) return '—';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return String(iso);
+  const pad = n => String(n).padStart(2, '0');
+  return `${date.getMonth() + 1}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 function renderUserCard() {
